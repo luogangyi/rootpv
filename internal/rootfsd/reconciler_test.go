@@ -624,3 +624,16 @@ func TestScanRuntimeStatesSkipsCorruptState(t *testing.T) {
 		t.Fatalf("states = %+v, want only valid", states)
 	}
 }
+
+// TestScanRuntimeStatesReturnsReadError 验证底层 I/O 错误不会被当作损坏状态
+// 静默跳过，避免掩盖运行时目录的权限或磁盘异常。
+func TestScanRuntimeStatesReturnsReadError(t *testing.T) {
+	runtimeRoot := filepath.Join(t.TempDir(), "runtime")
+	if err := os.MkdirAll(filepath.Join(runtimeRoot, "broken", "state.json"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := scanRuntimeStates(runtimeRoot); err == nil {
+		t.Fatal("scanRuntimeStates swallowed runtime state read error")
+	}
+}
