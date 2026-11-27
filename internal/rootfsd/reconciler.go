@@ -16,6 +16,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -261,7 +262,12 @@ func scanRuntimeStates(runtimeRoot string) ([]rootfsstate.State, error) {
 			continue
 		}
 		if err != nil {
-			return nil, fmt.Errorf("load runtime state %s: %w", entry.Name(), err)
+			// 单个 state 文件损坏或版本不兼容时不应中断整个节点的恢复与清理：
+			// 否则 Reconcile 会直接返回错误，使 rootfsd 在启动阶段进入 CrashLoop，
+			// 并连带跳过其余状态和 CRI-O 路由的清理，导致坏文件无法被移除。
+			// 这里跳过该条目，保留其余状态的恢复，坏文件留待人工或后续版本处理。
+			log.Printf("rootfsd: skip unreadable runtime state %s: %v", entry.Name(), err)
+			continue
 		}
 		if state.FormatVersion == rootfsstate.FormatShimV1 || state.FormatVersion == rootfsstate.FormatFlatV1 || recoverableDelegationState(state) {
 			states = append(states, state)

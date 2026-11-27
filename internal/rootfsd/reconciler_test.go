@@ -594,3 +594,33 @@ func TestRunscRecoveryMissingNamespaceFailsClosed(t *testing.T) {
 		t.Fatalf("delegate was invoked: %v", err)
 	}
 }
+
+// TestScanRuntimeStatesSkipsCorruptState 验证单个损坏的 state.json 不会中断
+// 整个节点的扫描：坏文件被跳过，其余有效状态仍被返回，从而避免 rootfsd
+// 在启动阶段因 Reconcile 硬失败而进入 CrashLoop。
+func TestScanRuntimeStatesSkipsCorruptState(t *testing.T) {
+	runtimeRoot := filepath.Join(t.TempDir(), "runtime")
+	valid := rootfsstate.State{
+		FormatVersion: rootfsstate.FormatFlatV1, ContainerID: "valid", LeaseID: "lease", Phase: rootfsstate.PhaseCreated,
+		Snapshotter: "overlayfs", RootfsChainID: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		MetaDir: "/tmp/meta", MergedDir: filepath.Join(runtimeRoot, "valid", "merged"),
+	}
+	if err := rootfsstate.Save(runtimeRoot, valid.ContainerID, valid); err != nil {
+		t.Fatalf("Save valid state: %v", err)
+	}
+	corruptDir := filepath.Join(runtimeRoot, "corrupt")
+	if err := os.MkdirAll(corruptDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(corruptDir, "state.json"), []byte("{"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	states, err := scanRuntimeStates(runtimeRoot)
+	if err != nil {
+		t.Fatalf("scanRuntimeStates returned error for corrupt state: %v", err)
+	}
+	if len(states) != 1 || states[0].ContainerID != "valid" {
+		t.Fatalf("states = %+v, want only valid", states)
+	}
+}
