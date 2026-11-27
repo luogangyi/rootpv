@@ -14,6 +14,7 @@ package rootfsstate
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -21,6 +22,11 @@ import (
 
 	"gitcode.com/openFuyao/rootpv/internal/atomicfile"
 )
+
+// ErrCorruptState 标记 state.json 内容损坏或版本/字段不合法（即解码或校验失败），
+// 与读取、权限等底层 I/O 错误区分。调用方可用 errors.Is 判断是否应跳过该条目，
+// 避免依赖错误文案这一跨包隐式契约。
+var ErrCorruptState = errors.New("corrupt runtime state")
 
 const (
 	FormatShimV1       = "rootpv-kata-shim-v1"
@@ -219,13 +225,13 @@ func Load(runtimeRoot, containerID string) (State, error) {
 	}
 	var state State
 	if err := json.Unmarshal(data, &state); err != nil {
-		return State{}, fmt.Errorf("decode runtime state: %w", err)
+		return State{}, fmt.Errorf("decode runtime state: %w: %w", ErrCorruptState, err)
 	}
 	if state.FormatVersion == "" {
 		state.FormatVersion = FormatNestedV1
 	}
 	if err := Validate(state); err != nil {
-		return State{}, fmt.Errorf("validate runtime state: %w", err)
+		return State{}, fmt.Errorf("validate runtime state: %w: %w", ErrCorruptState, err)
 	}
 	return state, nil
 }

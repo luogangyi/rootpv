@@ -267,9 +267,8 @@ func scanRuntimeStates(runtimeRoot string) ([]rootfsstate.State, error) {
 			// 并连带跳过其余状态和 CRI-O 路由的清理，导致坏文件无法被移除。
 			// 这里仅跳过解码/校验失败（内容损坏或版本不兼容）；读取、权限等底层
 			// I/O 错误仍返回，避免掩盖运行时目录异常。坏文件留待人工或后续版本处理。
-			message := err.Error()
-			corrupt := strings.HasPrefix(message, "decode runtime state: ") || strings.HasPrefix(message, "validate runtime state: ")
-			if !corrupt {
+			// 用 rootfsstate.ErrCorruptState 区分损坏与 I/O 错误，避免依赖跨包错误文案。
+			if !errors.Is(err, rootfsstate.ErrCorruptState) {
 				return nil, fmt.Errorf("load runtime state %s: %w", entry.Name(), err)
 			}
 			log.Printf("rootfsd: skip corrupt runtime state %s: %v", filepath.Join(runtimeRoot, entry.Name()), err)

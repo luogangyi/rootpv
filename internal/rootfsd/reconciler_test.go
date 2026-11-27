@@ -625,6 +625,37 @@ func TestScanRuntimeStatesSkipsCorruptState(t *testing.T) {
 	}
 }
 
+// TestScanRuntimeStatesSkipsIncompatibleVersion 验证版本/字段不合法（JSON 合法但
+// Validate 失败）的 state.json 同样被跳过，覆盖与解码失败不同的 validate 分支。
+func TestScanRuntimeStatesSkipsIncompatibleVersion(t *testing.T) {
+	runtimeRoot := filepath.Join(t.TempDir(), "runtime")
+	valid := rootfsstate.State{
+		FormatVersion: rootfsstate.FormatFlatV1, ContainerID: "valid", LeaseID: "lease", Phase: rootfsstate.PhaseCreated,
+		Snapshotter: "overlayfs", RootfsChainID: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		MetaDir: "/tmp/meta", MergedDir: filepath.Join(runtimeRoot, "valid", "merged"),
+	}
+	if err := rootfsstate.Save(runtimeRoot, valid.ContainerID, valid); err != nil {
+		t.Fatalf("Save valid state: %v", err)
+	}
+	incompatibleDir := filepath.Join(runtimeRoot, "incompatible")
+	if err := os.MkdirAll(incompatibleDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// 合法 JSON，但 format_version 不受支持，命中 Validate 分支。
+	payload := []byte(`{"format_version":"unsupported-runtime-v9","container_id":"incompatible"}`)
+	if err := os.WriteFile(filepath.Join(incompatibleDir, "state.json"), payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	states, err := scanRuntimeStates(runtimeRoot)
+	if err != nil {
+		t.Fatalf("scanRuntimeStates returned error for incompatible state: %v", err)
+	}
+	if len(states) != 1 || states[0].ContainerID != "valid" {
+		t.Fatalf("states = %+v, want only valid", states)
+	}
+}
+
 // TestScanRuntimeStatesReturnsReadError 验证底层 I/O 错误不会被当作损坏状态
 // 静默跳过，避免掩盖运行时目录的权限或磁盘异常。
 func TestScanRuntimeStatesReturnsReadError(t *testing.T) {
