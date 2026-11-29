@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/containerd/containerd"
 	"github.com/containerd/errdefs"
@@ -77,12 +78,60 @@ func (r Reconciler) Reconcile(ctx context.Context) error {
 	if r.RuntimeRoot == "" || r.Leases == nil {
 		return fmt.Errorf("reconciler runtime root and lease manager are required")
 	}
-	states, err := scanRuntimeStates(r.RuntimeRoot)
+	states, corruptStates, err := scanRuntimeStates(r.RuntimeRoot)
 	if err != nil {
 		return err
 	}
+	// 损坏/版本不兼容的 state 无法证明其写层没有活动租约。此时先固化准入
+	// 阻断，再继续恢复其余健康状态，避免守护进程既 CrashLoop 又放开新写者。
+	r.enforceRecoveryAdmission(corruptStates)
 	recovery := r.recoverStates(ctx, states)
 	return errors.Join(recovery.err, r.cleanupRecoveredStates(ctx, states, recovery), r.cleanupCRIORouting(ctx))
+}
+
+const recoveryIncompleteMarkerName = ".recovery-incomplete"
+
+type recoveryIncompleteMarker struct {
+	FormatVersion string    `json:"formatVersion"`
+	CorruptStates []string  `json:"corruptStates"`
+	UpdatedAt     time.Time `json:"updatedAt"`
+}
+
+// enforceRecoveryAdmission 根据损坏状态与持久标记决定是否允许新租约：
+//   - 检测到损坏状态：写入标记并阻断；
+//   - 无损坏状态但标记仍在：保持阻断，等待人工确认后删除标记；
+//   - 既无损坏状态也无标记：恢复正常准入。
+//
+// 标记必须持久化，否则在两次 Reconcile 之间删除坏文件会静默恢复写层所有权。
+func (r Reconciler) enforceRecoveryAdmission(corruptStates []string) {
+	markerPath := filepath.Join(r.RuntimeRoot, recoveryIncompleteMarkerName)
+	if len(corruptStates) > 0 {
+		reason := "unconfirmed write layer ownership for corrupt runtime state(s): " + strings.Join(corruptStates, ", ")
+		if err := writeRecoveryIncompleteMarker(markerPath, corruptStates); err != nil {
+			log.Printf("rootfsd: cannot persist recovery-incomplete marker %s: %v", markerPath, err)
+		}
+		r.Leases.BlockAdmission(reason)
+		log.Printf("rootfsd: block new leases until write layer ownership is confirmed: %s", reason)
+		return
+	}
+	if _, err := os.Stat(markerPath); err == nil {
+		r.Leases.BlockAdmission("recovery-incomplete marker present: " + markerPath)
+		log.Printf("rootfsd: new leases blocked by %s; remove it only after confirming the write layer is unused", markerPath)
+		return
+	} else if !os.IsNotExist(err) {
+		r.Leases.BlockAdmission("cannot inspect recovery-incomplete marker: " + err.Error())
+		log.Printf("rootfsd: cannot inspect recovery marker %s: %v", markerPath, err)
+		return
+	}
+	r.Leases.AllowAdmission()
+}
+
+func writeRecoveryIncompleteMarker(path string, corruptStates []string) error {
+	return writeJSONAtomic(path, recoveryIncompleteMarker{
+		FormatVersion: "recovery-incomplete-v1",
+		CorruptStates: corruptStates,
+		UpdatedAt:     time.Now().UTC(),
+	})
 }
 
 // recoverStates 尝试恢复每个状态的租约。单个状态损坏时保留错误并继续，
@@ -239,18 +288,21 @@ func retainRecoveredState(
 	}
 }
 
-func scanRuntimeStates(runtimeRoot string) ([]rootfsstate.State, error) {
+// scanRuntimeStates 返回可恢复状态和被跳过的损坏状态路径。损坏状态虽然不能
+// 阻断整轮恢复，但必须交给调用方固化准入阻断，否则其写层可能被新租约覆盖。
+func scanRuntimeStates(runtimeRoot string) ([]rootfsstate.State, []string, error) {
 	entries, err := os.ReadDir(runtimeRoot)
 	if os.IsNotExist(err) {
 		if err := os.MkdirAll(runtimeRoot, 0o755); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		return nil, nil
+		return nil, nil, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	states := make([]rootfsstate.State, 0, len(entries))
+	var corruptStates []string
 	for _, entry := range entries {
 		if !entry.IsDir() {
 			continue
@@ -269,16 +321,18 @@ func scanRuntimeStates(runtimeRoot string) ([]rootfsstate.State, error) {
 			// I/O 错误仍返回，避免掩盖运行时目录异常。坏文件留待人工或后续版本处理。
 			// 用 rootfsstate.ErrCorruptState 区分损坏与 I/O 错误，避免依赖跨包错误文案。
 			if !errors.Is(err, rootfsstate.ErrCorruptState) {
-				return nil, fmt.Errorf("load runtime state %s: %w", entry.Name(), err)
+				return nil, nil, fmt.Errorf("load runtime state %s: %w", entry.Name(), err)
 			}
-			log.Printf("rootfsd: skip corrupt runtime state %s: %v", filepath.Join(runtimeRoot, entry.Name()), err)
+			path := filepath.Join(runtimeRoot, entry.Name())
+			log.Printf("rootfsd: skip corrupt runtime state %s: %v", path, err)
+			corruptStates = append(corruptStates, path)
 			continue
 		}
 		if state.FormatVersion == rootfsstate.FormatShimV1 || state.FormatVersion == rootfsstate.FormatFlatV1 || recoverableDelegationState(state) {
 			states = append(states, state)
 		}
 	}
-	return states, nil
+	return states, corruptStates, nil
 }
 
 // recoverableDelegationState 仅恢复实际创建了持久化根文件系统的委托状态。

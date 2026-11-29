@@ -616,12 +616,15 @@ func TestScanRuntimeStatesSkipsCorruptState(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	states, err := scanRuntimeStates(runtimeRoot)
+	states, corrupt, err := scanRuntimeStates(runtimeRoot)
 	if err != nil {
 		t.Fatalf("scanRuntimeStates returned error for corrupt state: %v", err)
 	}
 	if len(states) != 1 || states[0].ContainerID != "valid" {
 		t.Fatalf("states = %+v, want only valid", states)
+	}
+	if len(corrupt) != 1 || corrupt[0] != filepath.Join(runtimeRoot, "corrupt") {
+		t.Fatalf("corrupt = %v, want corrupt runtime state path", corrupt)
 	}
 }
 
@@ -647,12 +650,15 @@ func TestScanRuntimeStatesSkipsIncompatibleVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	states, err := scanRuntimeStates(runtimeRoot)
+	states, corrupt, err := scanRuntimeStates(runtimeRoot)
 	if err != nil {
 		t.Fatalf("scanRuntimeStates returned error for incompatible state: %v", err)
 	}
 	if len(states) != 1 || states[0].ContainerID != "valid" {
 		t.Fatalf("states = %+v, want only valid", states)
+	}
+	if len(corrupt) != 1 || corrupt[0] != filepath.Join(runtimeRoot, "incompatible") {
+		t.Fatalf("corrupt = %v, want incompatible runtime state path", corrupt)
 	}
 }
 
@@ -664,7 +670,71 @@ func TestScanRuntimeStatesReturnsReadError(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := scanRuntimeStates(runtimeRoot); err == nil {
+	if _, _, err := scanRuntimeStates(runtimeRoot); err == nil {
 		t.Fatal("scanRuntimeStates swallowed runtime state read error")
+	}
+}
+
+// TestReconcileBlocksAdmissionUntilMarkerRemoved 覆盖 P1 回归：恢复阶段遇到无法
+// 判定所属写层的损坏状态时，必须拒绝新租约，即使坏文件事后被删除也不能放开，
+// 直到人工删除 .recovery-incomplete 标记确认写层无人使用。
+func TestReconcileBlocksAdmissionUntilMarkerRemoved(t *testing.T) {
+	runtimeRoot := filepath.Join(t.TempDir(), "runtime")
+	rootPath := filepath.Join(t.TempDir(), "persistent")
+	old := NewLeaseManager("node-1", nil)
+	lease := acquireRecoveryLease(t, old, rootPath, "container-id")
+	writeRecoveryState(t, recoveryStateInput{runtimeRoot: runtimeRoot, lease: lease, rootPath: rootPath, phase: rootfsstate.PhaseCreated})
+	abandonLease(t, old, lease.LeaseID)
+
+	leasePath := filepath.Join(rootPath, "meta", "lease.json")
+	originalLease, err := os.ReadFile(leasePath)
+	if err != nil {
+		t.Fatalf("read lease.json: %v", err)
+	}
+	statePath := rootfsstate.Path(runtimeRoot, "container-id")
+	if err := os.WriteFile(statePath, []byte("{"), 0o644); err != nil {
+		t.Fatalf("corrupt state: %v", err)
+	}
+
+	markerPath := filepath.Join(runtimeRoot, recoveryIncompleteMarkerName)
+	reconciler := Reconciler{RuntimeRoot: runtimeRoot, Leases: NewLeaseManager("node-1", nil), Processes: fakeProcessChecker{}, Cleaner: &fakeRecoveryCleaner{}}
+	if err := reconciler.Reconcile(context.Background()); err != nil {
+		t.Fatalf("Reconcile with corrupt state: %v", err)
+	}
+	if _, err := os.Stat(markerPath); err != nil {
+		t.Fatalf("recovery-incomplete marker not written: %v", err)
+	}
+	// 真实守护进程只有一个租约管理器，准入阻断对同一实例的所有新写者生效。
+	competitor := reconciler.Leases
+	if _, err := competitor.Acquire(context.Background(), recoveryAcquireRequest(rootPath, "other-container")); !containsError(err, "recovery_incomplete") {
+		t.Fatalf("expected new lease to be blocked, got %v", err)
+	}
+	if _, err := competitor.Acquire(context.Background(), recoveryAcquireRequest(rootPath, "other-container")); !containsError(err, "recovery_incomplete") {
+		t.Fatalf("expected repeated new lease to be blocked, got %v", err)
+	}
+	if after, err := os.ReadFile(leasePath); err != nil || string(after) != string(originalLease) {
+		t.Fatalf("lease.json overwritten under blocked admission: %v %s", err, after)
+	}
+
+	// 坏文件被删除但标记仍在：仍要阻断，避免以“文件消失”绕过所有权确认。
+	if err := os.Remove(statePath); err != nil {
+		t.Fatalf("remove corrupt state: %v", err)
+	}
+	if err := reconciler.Reconcile(context.Background()); err != nil {
+		t.Fatalf("Reconcile after removing corrupt state: %v", err)
+	}
+	if _, err := competitor.Acquire(context.Background(), recoveryAcquireRequest(rootPath, "other-container")); !containsError(err, "recovery_incomplete") {
+		t.Fatalf("expected admission to stay blocked while marker present, got %v", err)
+	}
+
+	// 人工确认写层无人使用后移除标记，准入恢复，新写者可以取得租约。
+	if err := os.Remove(markerPath); err != nil {
+		t.Fatalf("remove marker: %v", err)
+	}
+	if err := reconciler.Reconcile(context.Background()); err != nil {
+		t.Fatalf("Reconcile after removing marker: %v", err)
+	}
+	if _, err := competitor.Acquire(context.Background(), recoveryAcquireRequest(rootPath, "other-container")); err != nil {
+		t.Fatalf("expected admission to resume after marker removal, got %v", err)
 	}
 }

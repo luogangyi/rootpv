@@ -114,6 +114,10 @@ type LeaseManager struct {
 	released        map[string]uint64
 	releasedOrder   []releasedLeaseRecord
 	releaseSequence uint64
+	// admissionBlocked 在无法确认某个持久写层的所有权时阻断所有新租约。
+	// 恢复阶段仍可重取已有租约（Recover），只有新增写者会被拒绝。
+	admissionBlocked bool
+	admissionReason  string
 }
 
 // NewLeaseManager 管理进程内持有的 flock 及其磁盘元数据；flock 是同一持久写层的单写者约束。
@@ -129,9 +133,43 @@ func NewLeaseManager(nodeName string, now func() time.Time) *LeaseManager {
 	}
 }
 
+// BlockAdmission 在持久写层所有权确认前拒绝所有新租约。reason 会被写入
+// 返回给调用方的错误，便于定位需要人工处理的损坏状态。
+func (m *LeaseManager) BlockAdmission(reason string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.admissionBlocked = true
+	m.admissionReason = reason
+}
+
+// AllowAdmission 在人工确认写层不再被使用后恢复新租约。
+func (m *LeaseManager) AllowAdmission() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.admissionBlocked = false
+	m.admissionReason = ""
+}
+
+func (m *LeaseManager) admissionErr() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.admissionBlocked {
+		return nil
+	}
+	reason := m.admissionReason
+	if reason == "" {
+		reason = "unknown"
+	}
+	return fmt.Errorf("recovery_incomplete: %s", reason)
+}
+
 // Acquire 创建并持有 upperdir 的非阻塞独占 flock，同时原子写入可恢复的 lease 元数据。
+// 恢复期存在无法确认所有权的损坏状态时，此处会在触碰写层前直接拒绝新租约。
 func (m *LeaseManager) Acquire(ctx context.Context, req LeaseAcquireRequest) (lease Lease, returnErr error) {
 	if err := ctx.Err(); err != nil {
+		return Lease{}, err
+	}
+	if err := m.admissionErr(); err != nil {
 		return Lease{}, err
 	}
 	if req.RootPath == "" || req.ContainerID == "" {

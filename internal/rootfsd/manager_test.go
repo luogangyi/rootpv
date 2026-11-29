@@ -13,6 +13,7 @@
 package rootfsd
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -25,6 +26,7 @@ import (
 
 	apiv1alpha1 "gitcode.com/openFuyao/rootpv/internal/apis/rootfs/v1alpha1"
 	"gitcode.com/openFuyao/rootpv/internal/rootfs"
+	"gitcode.com/openFuyao/rootpv/internal/rootfsstate"
 )
 
 const (
@@ -229,6 +231,73 @@ func TestManagerFlatResolveHoldsLeaseUntilRelease(t *testing.T) {
 	}
 	if _, err := manager.ReleaseRootfs(context.Background(), apiv1alpha1.ReleaseRootfsRequest{LeaseID: resp.LeaseID}); err != nil {
 		t.Fatalf("idempotent ReleaseRootfs: %v", err)
+	}
+}
+
+// TestManagerReconcileBlocksNewWriterOnCorruptRuntimeState 覆盖 luogangyi 指出的
+// P1 回归：守护进程重启后若活动 state 损坏或版本未知，Reconcile 不能再放任第二个
+// 容器对同一写层取得新租约并覆盖 lease.json；必须 fail-closed 直到人工确认。
+func TestManagerReconcileBlocksNewWriterOnCorruptRuntimeState(t *testing.T) {
+	corruptPayloads := map[string][]byte{
+		"corrupt-json":   []byte("{"),
+		"unknown-format": []byte(`{"format_version":"unsupported-runtime-v9","container_id":"container-id"}`),
+	}
+	for name, payload := range corruptPayloads {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			tmp := t.TempDir()
+			pod := testPodRootfs(tmp)
+			manager := NewManager(ManagerOptions{NodeName: "gpu-node-1"})
+			if err := manager.RegisterPod(ctx, pod); err != nil {
+				t.Fatalf("RegisterPod: %v", err)
+			}
+			req := resolveRequest(pod, "container-id")
+			req.Snapshotter = "overlayfs"
+			req.RootfsChainID = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+			resp, err := manager.ResolveRootfs(ctx, req)
+			if err != nil {
+				t.Fatalf("ResolveRootfs: %v", err)
+			}
+			rootPath := filepath.Join(tmp, "containers", "dev")
+			runtimeRoot := filepath.Join(t.TempDir(), "runtime")
+			if err := rootfsstate.Save(runtimeRoot, "container-id", rootfsstate.State{
+				FormatVersion: rootfsstate.FormatFlatV1, ContainerID: "container-id", LeaseID: resp.LeaseID, Phase: rootfsstate.PhaseCreated,
+				Snapshotter: "overlayfs", RootfsChainID: req.RootfsChainID,
+				MetaDir: filepath.Join(rootPath, "meta"), MergedDir: filepath.Join(runtimeRoot, "container-id", "merged"),
+			}); err != nil {
+				t.Fatalf("Save runtime state: %v", err)
+			}
+			leasePath := filepath.Join(rootPath, "meta", "lease.json")
+			originalLease, err := os.ReadFile(leasePath)
+			if err != nil {
+				t.Fatalf("read lease.json: %v", err)
+			}
+			if err := os.WriteFile(rootfsstate.Path(runtimeRoot, "container-id"), payload, 0o644); err != nil {
+				t.Fatalf("corrupt runtime state: %v", err)
+			}
+			abandonLease(t, manager.leases, resp.LeaseID)
+
+			restarted := NewManager(ManagerOptions{NodeName: "gpu-node-1"})
+			if err := restarted.RegisterPod(ctx, pod); err != nil {
+				t.Fatalf("RegisterPod on restarted manager: %v", err)
+			}
+			if err := restarted.Reconcile(ctx, runtimeRoot, &fakeRecoveryCleaner{}); err != nil {
+				t.Fatalf("Reconcile: %v", err)
+			}
+
+			second := req
+			second.ContainerID = "container-id-2"
+			if _, err := restarted.ResolveRootfs(ctx, second); err == nil || !strings.Contains(err.Error(), "recovery_incomplete") {
+				t.Fatalf("expected new writer to be rejected with recovery_incomplete, got %v", err)
+			}
+			after, err := os.ReadFile(leasePath)
+			if err != nil {
+				t.Fatalf("read lease.json after rejected write: %v", err)
+			}
+			if !bytes.Equal(after, originalLease) {
+				t.Fatalf("lease.json was overwritten while ownership was unconfirmed:\nbefore=%s\nafter=%s", originalLease, after)
+			}
+		})
 	}
 }
 
