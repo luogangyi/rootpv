@@ -55,6 +55,8 @@ type Reconciler struct {
 	Runtime     RuntimeStateChecker
 	Cleaner     RecoveryCleaner
 	removeAll   func(string) error
+	// writeMarker 是标记落盘的注入点，便于测试磁盘故障（如 ENOSPC）下的行为。
+	writeMarker func(string, recoveryIncompleteMarker) error
 }
 
 type recoveryResult struct {
@@ -98,21 +100,38 @@ type recoveryIncompleteMarker struct {
 }
 
 // enforceRecoveryAdmission 根据损坏状态与持久标记决定是否允许新租约：
-//   - 检测到损坏状态：写入标记并阻断；
+//   - 检测到损坏状态：先阻断并保留待落盘证据，再尝试持久化标记；
+//   - 无损坏状态但存在尚未落盘的阻断证据：重试持久化，失败则保持阻断；
 //   - 无损坏状态但标记仍在：保持阻断，等待人工确认后删除标记；
-//   - 既无损坏状态也无标记：恢复正常准入。
+//   - 既无损坏状态、无待落盘证据、也无标记：恢复正常准入。
 //
-// 标记必须持久化，否则在两次 Reconcile 之间删除坏文件会静默恢复写层所有权。
+// 标记必须持久化：仅在内存中阻断无法覆盖“下一轮坏文件被删”或进程重启后的场景。
+// 落盘失败时也不能放开准入，必须保留证据并在后续协调中重试。
 func (r Reconciler) enforceRecoveryAdmission(corruptStates []string) {
 	markerPath := filepath.Join(r.RuntimeRoot, recoveryIncompleteMarkerName)
 	if len(corruptStates) > 0 {
 		reason := "unconfirmed write layer ownership for corrupt runtime state(s): " + strings.Join(corruptStates, ", ")
-		if err := writeRecoveryIncompleteMarker(markerPath, corruptStates); err != nil {
-			log.Printf("rootfsd: cannot persist recovery-incomplete marker %s: %v", markerPath, err)
+		marker := newRecoveryIncompleteMarker(corruptStates)
+		// 先阻断并保留证据，再落盘；即便落盘失败也不会丢失阻断。
+		r.Leases.blockAdmissionWithUnpersistedEvidence(marker, reason)
+		if err := r.persistRecoveryMarker(markerPath, marker); err != nil {
+			log.Printf("rootfsd: cannot persist recovery-incomplete marker %s: %v; keeping new leases blocked and will retry", markerPath, err)
+			return
 		}
-		r.Leases.BlockAdmission(reason)
+		r.Leases.markAdmissionEvidencePersisted()
 		log.Printf("rootfsd: block new leases until write layer ownership is confirmed: %s", reason)
 		return
+	}
+	// 没有新检出的损坏状态，但上一轮标记可能仍未成功落盘：必须重试持久化，
+	// 不能因为坏文件与标记都不存在就自动放开准入。
+	if marker, pending := r.Leases.unpersistedAdmissionEvidence(); pending {
+		if err := r.persistRecoveryMarker(markerPath, marker); err != nil {
+			r.Leases.BlockAdmission("cannot persist recovery-incomplete marker: " + err.Error())
+			log.Printf("rootfsd: cannot persist recovery-incomplete marker %s: %v; keeping new leases blocked", markerPath, err)
+			return
+		}
+		r.Leases.markAdmissionEvidencePersisted()
+		log.Printf("rootfsd: recovery-incomplete marker persisted on retry: %s", markerPath)
 	}
 	if _, err := os.Stat(markerPath); err == nil {
 		r.Leases.BlockAdmission("recovery-incomplete marker present: " + markerPath)
@@ -126,12 +145,23 @@ func (r Reconciler) enforceRecoveryAdmission(corruptStates []string) {
 	r.Leases.AllowAdmission()
 }
 
-func writeRecoveryIncompleteMarker(path string, corruptStates []string) error {
-	return writeJSONAtomic(path, recoveryIncompleteMarker{
+func (r Reconciler) persistRecoveryMarker(path string, marker recoveryIncompleteMarker) error {
+	if r.writeMarker != nil {
+		return r.writeMarker(path, marker)
+	}
+	return writeRecoveryIncompleteMarker(path, marker)
+}
+
+func newRecoveryIncompleteMarker(corruptStates []string) recoveryIncompleteMarker {
+	return recoveryIncompleteMarker{
 		FormatVersion: "recovery-incomplete-v1",
 		CorruptStates: corruptStates,
 		UpdatedAt:     time.Now().UTC(),
-	})
+	}
+}
+
+func writeRecoveryIncompleteMarker(path string, marker recoveryIncompleteMarker) error {
+	return writeJSONAtomic(path, marker)
 }
 
 // recoverStates 尝试恢复每个状态的租约。单个状态损坏时保留错误并继续，

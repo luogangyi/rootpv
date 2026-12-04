@@ -727,14 +727,19 @@ func TestReconcileBlocksAdmissionUntilMarkerRemoved(t *testing.T) {
 		t.Fatalf("expected admission to stay blocked while marker present, got %v", err)
 	}
 
-	// 人工确认写层无人使用后移除标记，准入恢复，新写者可以取得租约。
+	// 人工确认写层无人使用后移除标记，准入恢复。用全新 rootPath 验证闸门已放开；
+	// 原 rootPath 仍保留未释放的 lease.json，由持久证据继续拒绝覆盖。
 	if err := os.Remove(markerPath); err != nil {
 		t.Fatalf("remove marker: %v", err)
 	}
 	if err := reconciler.Reconcile(context.Background()); err != nil {
 		t.Fatalf("Reconcile after removing marker: %v", err)
 	}
-	if _, err := competitor.Acquire(context.Background(), recoveryAcquireRequest(rootPath, "other-container")); err != nil {
+	freshRootPath := filepath.Join(t.TempDir(), "persistent-fresh")
+	if _, err := competitor.Acquire(context.Background(), recoveryAcquireRequest(freshRootPath, "fresh-container")); err != nil {
 		t.Fatalf("expected admission to resume after marker removal, got %v", err)
+	}
+	if _, err := competitor.Acquire(context.Background(), recoveryAcquireRequest(rootPath, "other-container")); !containsError(err, "persistent_upper_in_use") {
+		t.Fatalf("expected active lease.json to keep the original rootfs protected, got %v", err)
 	}
 }

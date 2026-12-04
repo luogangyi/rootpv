@@ -118,6 +118,10 @@ type LeaseManager struct {
 	// 恢复阶段仍可重取已有租约（Recover），只有新增写者会被拒绝。
 	admissionBlocked bool
 	admissionReason  string
+	// unpersistedEvidence 保存尚未成功落盘的阻断证据。标记因磁盘故障写入失败时，
+	// 内存闸门不能作为唯一保障：后续协调必须据此重试持久化，不能因为坏文件与
+	// 标记都不存在就自动放开准入。
+	unpersistedEvidence *recoveryIncompleteMarker
 }
 
 // NewLeaseManager 管理进程内持有的 flock 及其磁盘元数据；flock 是同一持久写层的单写者约束。
@@ -148,6 +152,35 @@ func (m *LeaseManager) AllowAdmission() {
 	defer m.mu.Unlock()
 	m.admissionBlocked = false
 	m.admissionReason = ""
+}
+
+// blockAdmissionWithUnpersistedEvidence 阻断新租约，并保留尚未成功落盘的
+// 阻断证据，供后续协调重试持久化。
+func (m *LeaseManager) blockAdmissionWithUnpersistedEvidence(marker recoveryIncompleteMarker, reason string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.admissionBlocked = true
+	m.admissionReason = reason
+	pending := marker
+	m.unpersistedEvidence = &pending
+}
+
+// unpersistedAdmissionEvidence 返回仍未成功落盘的阻断证据。
+func (m *LeaseManager) unpersistedAdmissionEvidence() (recoveryIncompleteMarker, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.unpersistedEvidence == nil {
+		return recoveryIncompleteMarker{}, false
+	}
+	return *m.unpersistedEvidence, true
+}
+
+// markAdmissionEvidencePersisted 在标记成功落盘后清除待落盘证据；准入仍保持
+// 阻断，直到人工删除标记确认写层无人使用。
+func (m *LeaseManager) markAdmissionEvidencePersisted() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.unpersistedEvidence = nil
 }
 
 func (m *LeaseManager) admissionErr() error {
@@ -209,6 +242,11 @@ func (m *LeaseManager) Acquire(ctx context.Context, req LeaseAcquireRequest) (le
 		}
 	}()
 	// base.json 将持久写层绑定到确定的镜像 chain ID，阻止跨镜像错误复用。
+	// 在触碰 base/work 之前先确认磁盘上没有未释放的活动租约：这是重启后仍可
+	// 依赖的持久证据，避免恢复标记落盘失败时新租约覆盖原写层。
+	if err := ensureLeaseReleased(filepath.Join(req.RootPath, "meta", "lease.json")); err != nil {
+		return Lease{}, err
+	}
 	if err := ensureBaseMetadata(req.RootPath, req.Snapshotter, req.RootfsChainID, req.BaseImagePolicy); err != nil {
 		return Lease{}, err
 	}
@@ -584,6 +622,27 @@ func randomID() (string, error) {
 		return "", err
 	}
 	return fmt.Sprintf("%x", data[:]), nil
+}
+
+// ensureLeaseReleased 拒绝覆盖磁盘上尚未释放的活动租约。租约释放会先持久化
+// released 状态再解锁，因此 lease.json 是重启后仍可靠的持久证据；它不依赖
+// 可能因磁盘故障而未落盘的恢复标记。
+func ensureLeaseReleased(path string) error {
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("persistent_upper_in_use: read existing lease metadata: %w", err)
+	}
+	var metadata LeaseMetadata
+	if err := json.Unmarshal(data, &metadata); err != nil {
+		return fmt.Errorf("persistent_upper_in_use: existing lease metadata is unreadable: %w", err)
+	}
+	if metadata.Phase != LeasePhaseReleased {
+		return fmt.Errorf("persistent_upper_in_use: previous lease %q for container %q is not released (phase %q)", metadata.LeaseID, metadata.ContainerID, metadata.Phase)
+	}
+	return nil
 }
 
 func ensureBaseMetadata(rootPath, snapshotter, rootfsChainID, policy string) error {
