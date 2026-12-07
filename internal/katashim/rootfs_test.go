@@ -32,6 +32,7 @@ import (
 )
 
 type fixture struct {
+	resolve   api.ResolveRootfsRequest
 	lifecycle *RootfsLifecycle
 	request   *task.CreateTaskRequest
 	delegate  *fakeTask
@@ -62,7 +63,8 @@ func (d *fakeTask) Delete(_ context.Context, r *task.DeleteRequest) (*task.Delet
 
 type fakeRootfs struct{ f *fixture }
 
-func (r fakeRootfs) ResolveRootfs(context.Context, api.ResolveRootfsRequest) (api.ResolveRootfsResponse, error) {
+func (r fakeRootfs) ResolveRootfs(_ context.Context, req api.ResolveRootfsRequest) (api.ResolveRootfsResponse, error) {
+	r.f.resolve = req
 	r.f.steps = append(r.f.steps, "resolve")
 	root := filepath.Join(r.f.lifecycle.Config.RuntimeRoot, "pvc")
 	return api.ResolveRootfsResponse{Enabled: true, LeaseID: "lease", UpperDir: root + "/upper", WorkDir: root + "/work", MetaDir: root + "/meta"}, nil

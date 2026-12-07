@@ -649,6 +649,7 @@ func (w Wrapper) newFlatCreateTransaction(ctx context.Context, create flatCreate
 	if err != nil {
 		return nil, err
 	}
+	create.resolve.WrapperPID, create.resolve.WrapperStartTime = identity.PID, identity.StartTime
 	source, response, err := w.resolveFlatSource(ctx, create)
 	if err != nil {
 		return nil, err
@@ -877,6 +878,9 @@ func (t *flatCreateTransaction) validatedSource() (SourceOverlay, error) {
 }
 
 func (t *flatCreateTransaction) mountOverlay(validated SourceOverlay) error {
+	if err := rootfsstate.RecordMountIntent(t.response.MetaDir, t.response.LeaseID); err != nil {
+		return fmt.Errorf("record rootfs mount intent: %w", err)
+	}
 	if err := t.wrapper.FlatMounter.Probe(t.response.UpperDir); err != nil {
 		return err
 	}

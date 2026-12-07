@@ -334,7 +334,13 @@ func (m *Manager) acquireResolvedLease(ctx context.Context, req apiv1alpha1.Reso
 		if err := prepareSpecDirs(pvcHostPath, target.pod, target.spec, false); err != nil {
 			return err
 		}
-		lease, err := m.leases.Acquire(ctx, LeaseAcquireRequest{RootPath: rootPath, ContainerID: req.ContainerID, Namespace: target.pod.Namespace, PodName: target.pod.PodName, PodUID: target.pod.PodUID, ContainerName: target.spec.ContainerName, Snapshotter: req.Snapshotter, RootfsChainID: req.RootfsChainID, BaseImagePolicy: target.spec.BaseImagePolicy})
+		lease, err := m.leases.Acquire(ctx, LeaseAcquireRequest{
+			RootPath: rootPath, ContainerID: req.ContainerID,
+			Namespace: target.pod.Namespace, PodName: target.pod.PodName, PodUID: target.pod.PodUID,
+			ContainerName: target.spec.ContainerName, Snapshotter: req.Snapshotter,
+			RootfsChainID: req.RootfsChainID, BaseImagePolicy: target.spec.BaseImagePolicy,
+			Wrapper: rootfsstate.ProcessIdentity{PID: req.WrapperPID, StartTime: req.WrapperStartTime},
+		})
 		if err == nil {
 			leaseID = lease.LeaseID
 		}

@@ -305,6 +305,13 @@ func retainRecoveredState(
 		// Only the shim Delete path releases it while either owner is alive.
 		return sameBoot && processes.Alive(state.Shim), nil
 	}
+	// A containerd shim still owns create after the wrapper exits and before
+	// its task is published. NotFound (or an older scanned phase) cannot prove
+	// abandonment while this PID/start-time identity lives. CRI-O uses its own
+	// runtime ownership check; its wrapper parent is not a containerd shim.
+	if state.RuntimeProvider != crio.Provider && processes.Alive(state.Shim) {
+		return true, nil
+	}
 	if state.FormatVersion == rootfsstate.FormatDelegationV1 && state.RootfsEnabled {
 		return runtime.Present(ctx, state)
 	}
@@ -413,23 +420,36 @@ func (ContainerdRuntimeStateChecker) Present(ctx context.Context, state rootfsst
 type ProcProcessChecker struct{}
 
 func (ProcProcessChecker) Alive(identity rootfsstate.ProcessIdentity) bool {
-	if !identity.Valid() {
-		return false
-	}
-	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", identity.PID))
+	alive, err := processIdentityAlive(identity)
 	if err != nil {
 		return false
 	}
+	return alive
+}
+
+// Orphan acquisition needs errors as well as liveness: unreadable process
+// evidence must never be interpreted as proof that the creator has exited.
+func processIdentityAlive(identity rootfsstate.ProcessIdentity) (bool, error) {
+	if !identity.Valid() {
+		return false, nil
+	}
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", identity.PID))
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
 	closeParen := strings.LastIndexByte(string(data), ')')
 	if closeParen < 0 {
-		return false
+		return false, fmt.Errorf("invalid process stat for %d", identity.PID)
 	}
 	fields := strings.Fields(string(data[closeParen+1:]))
 	if len(fields) <= 19 {
-		return false
+		return false, fmt.Errorf("incomplete process stat for %d", identity.PID)
 	}
 	startTime, err := strconv.ParseUint(fields[19], 10, 64)
-	return err == nil && startTime == identity.StartTime
+	return err == nil && startTime == identity.StartTime, err
 }
 
 type FailClosedRecoveryCleaner struct{}

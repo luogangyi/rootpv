@@ -37,6 +37,8 @@ type CleanShutdownInfo struct {
 }
 
 type ResolveRootfsRequest struct {
+	WrapperPID       int               `json:"wrapper_pid,omitempty"`
+	WrapperStartTime uint64            `json:"wrapper_start_time,omitempty"`
 	ContainerID      string            `json:"container_id,omitempty"`
 	Bundle           string            `json:"bundle,omitempty"`
 	OriginalRootPath string            `json:"original_root_path,omitempty"`
