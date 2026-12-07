@@ -225,13 +225,13 @@ func Load(runtimeRoot, containerID string) (State, error) {
 	}
 	var state State
 	if err := json.Unmarshal(data, &state); err != nil {
-		return State{}, fmt.Errorf("decode runtime state: %w: %w", ErrCorruptState, err)
+		return State{}, fmt.Errorf("decode state.json: %w: %w", ErrCorruptState, err)
 	}
 	if state.FormatVersion == "" {
 		state.FormatVersion = FormatNestedV1
 	}
 	if err := Validate(state); err != nil {
-		return State{}, fmt.Errorf("validate runtime state: %w: %w", ErrCorruptState, err)
+		return State{}, fmt.Errorf("validate state.json: %w: %w", ErrCorruptState, err)
 	}
 	return state, nil
 }

@@ -189,7 +189,7 @@ func TestLoadRejectsMalformedRuntimeState(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "state.json"), []byte("{"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Load(root, "container-1"); err == nil || !strings.Contains(err.Error(), "decode runtime state") {
+	if _, err := Load(root, "container-1"); err == nil || !strings.Contains(err.Error(), "decode state.json") {
 		t.Fatalf("expected malformed state error, got %v", err)
 	}
 }

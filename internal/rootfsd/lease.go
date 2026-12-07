@@ -403,14 +403,24 @@ func (l *recoveryLock) release() error {
 	return releaseErr
 }
 
-func loadRecoveryMetadata(state rootfsstate.State) (LeaseMetadata, error) {
-	data, err := os.ReadFile(filepath.Join(state.MetaDir, "lease.json"))
+// readLeaseMetadataFile 读取并反序列化指定路径的 lease.json，供恢复与冲突检查共用，
+// 避免多处重复实现读取与解码逻辑而逐渐分叉。仅负责读取与解码，语义判断由调用方完成。
+func readLeaseMetadataFile(path string) (LeaseMetadata, error) {
+	data, err := os.ReadFile(path)
 	if err != nil {
-		return LeaseMetadata{}, fmt.Errorf("read recovered lease metadata: %w", err)
+		return LeaseMetadata{}, err
 	}
 	var metadata LeaseMetadata
 	if err := json.Unmarshal(data, &metadata); err != nil {
-		return LeaseMetadata{}, fmt.Errorf("decode recovered lease metadata: %w", err)
+		return LeaseMetadata{}, err
+	}
+	return metadata, nil
+}
+
+func loadRecoveryMetadata(state rootfsstate.State) (LeaseMetadata, error) {
+	metadata, err := readLeaseMetadataFile(filepath.Join(state.MetaDir, "lease.json"))
+	if err != nil {
+		return LeaseMetadata{}, fmt.Errorf("read recovered lease metadata: %w", err)
 	}
 	if metadata.FormatVersion != LeaseMetadataFormatV1 || metadata.LeaseID != state.LeaseID || metadata.ContainerID != state.ContainerID {
 		return LeaseMetadata{}, fmt.Errorf("recovered lease metadata mismatch")
@@ -672,6 +682,14 @@ func (m *LeaseManager) lockRootfs(file *os.File, rootPath string) error {
 // reclaimOrphanHeld 回收本进程内残留的孤立租约：wrapper 在取得租约后、首次
 // 落盘运行态前退出时，租约仍留在 m.held 并持有 flock，但磁盘上没有 state.json。
 // 此时后续创建会被自己的旧 fd 永久阻塞，必须在这里释放。
+//
+// 前提与约束：孤立判定只看“运行态目录不存在”，不额外校验 wrapper 存活。该窗口
+// （acquired 且尚未首次 saveState）内若同一 rootPath 被并发重复 create，理论上可能
+// 误回收仍存活的 wrapper 租约。正常运行中一个 PVC/rootPath 同时只有一个创建者，
+// 由上层调度保证不会并发重复 create，故该窗口不与之重叠；回收本身在 m.mu 下串行，
+// 与 Acquire 对 m.held 的增删互斥。若将来放开同一 rootPath 的并发创建，需在回收前
+// 追加 wrapper 存活性/进程身份校验（可复用 ProcessChecker 思路）。
+// 相关回归用例见 lease_test.go 的同 daemon / 跨重启孤立与“运行态曾落盘仍受保护”三组。
 func (m *LeaseManager) reclaimOrphanHeld(rootPath string) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -732,17 +750,12 @@ func (m *LeaseManager) leaseUnreferenced(containerID, leaseID string) (bool, err
 // 目录引用它。若不回收，该持久写层将永远无法再次创建。此处用运行态目录的存在性
 // 精确区分该窗口与“运行态曾落盘后损坏/被删”的场景，后者仍保持 fail-closed。
 func (m *LeaseManager) ensureNoConflictingLease(rootPath string) error {
-	path := filepath.Join(rootPath, "meta", "lease.json")
-	data, err := os.ReadFile(path)
+	metadata, err := readLeaseMetadataFile(filepath.Join(rootPath, "meta", "lease.json"))
 	if os.IsNotExist(err) {
 		return nil
 	}
 	if err != nil {
 		return fmt.Errorf("persistent_upper_in_use: read existing lease metadata: %w", err)
-	}
-	var metadata LeaseMetadata
-	if err := json.Unmarshal(data, &metadata); err != nil {
-		return fmt.Errorf("persistent_upper_in_use: existing lease metadata is unreadable: %w", err)
 	}
 	if metadata.Phase == LeasePhaseReleased {
 		return nil
