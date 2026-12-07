@@ -226,6 +226,14 @@ rm -f /run/rootpv/rootfs/.recovery-incomplete
 期间继续阻断新租约；处理磁盘问题后可先重建标记、再按上述流程人工确认后删除。
 在未确认写层无人使用前删除标记，可能导致多写者并发写同一 upper，造成数据损坏。
 
+### 并发约束：同一持久写层同一时刻只允许一个创建者
+
+同一个 PVC/`rootPath` 在任意时刻只允许一个创建请求，由上层调度（containerd snapshotter
+按 key 串行）保证，rootfsd 不并发处理同一 `rootPath` 的重复 create。孤立租约回收依赖该
+前提：在“取得租约、但尚未首次写入运行态”的窗口内，rootfsd 只能依据运行态目录不存在来
+判定租约已无主（该阶段尚未记录 wrapper 进程身份，无法做进程存活校验）。若绕过上层调度
+并发创建同一 `rootPath`，理论上可能误回收仍存活的租约，导致同一 upper 出现并发写者。
+
 ## 卸载与节点配置清理
 
 先删除所有 RootPV workload，确认 runtime state、merged 挂载和 PVC 租约已释放，

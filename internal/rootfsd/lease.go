@@ -289,13 +289,26 @@ func (m *LeaseManager) Acquire(ctx context.Context, req LeaseAcquireRequest) (le
 		AcquiredAt:    now,
 		UpdatedAt:     now,
 	}
-	if err := writeJSONAtomic(filepath.Join(req.RootPath, "meta", "lease.json"), metadata); err != nil {
-		return Lease{}, fmt.Errorf("write lease metadata: %w", err)
-	}
+	// 周期 Reconcile 与 create 并发运行，可能在入口检查之后才置位准入阻断。
+	// 在真正写入新的 lease.json 前持锁再校验一次，避免阻断生效后仍落下新租约。
 	m.mu.Lock()
-	m.held[leaseID] = &heldLease{file: file, rootPath: req.RootPath, metadata: metadata}
-	m.forgetReleasedLocked(leaseID)
+	if m.admissionBlocked {
+		reason := m.admissionReason
+		if reason == "" {
+			reason = "unknown"
+		}
+		m.mu.Unlock()
+		return Lease{}, fmt.Errorf("recovery_incomplete: %s", reason)
+	}
+	writeErr := writeJSONAtomic(filepath.Join(req.RootPath, "meta", "lease.json"), metadata)
+	if writeErr == nil {
+		m.held[leaseID] = &heldLease{file: file, rootPath: req.RootPath, metadata: metadata}
+		m.forgetReleasedLocked(leaseID)
+	}
 	m.mu.Unlock()
+	if writeErr != nil {
+		return Lease{}, fmt.Errorf("write lease metadata: %w", writeErr)
+	}
 	locked = false
 	file = nil
 	return Lease{LeaseID: leaseID, RootPath: req.RootPath}, nil
@@ -412,7 +425,8 @@ func readLeaseMetadataFile(path string) (LeaseMetadata, error) {
 	}
 	var metadata LeaseMetadata
 	if err := json.Unmarshal(data, &metadata); err != nil {
-		return LeaseMetadata{}, err
+		// 保留“解码失败”语义，便于调用方在读取成功但内容损坏时区分诊断。
+		return LeaseMetadata{}, fmt.Errorf("decode lease metadata: %w", err)
 	}
 	return metadata, nil
 }
@@ -683,12 +697,14 @@ func (m *LeaseManager) lockRootfs(file *os.File, rootPath string) error {
 // 落盘运行态前退出时，租约仍留在 m.held 并持有 flock，但磁盘上没有 state.json。
 // 此时后续创建会被自己的旧 fd 永久阻塞，必须在这里释放。
 //
-// 前提与约束：孤立判定只看“运行态目录不存在”，不额外校验 wrapper 存活。该窗口
-// （acquired 且尚未首次 saveState）内若同一 rootPath 被并发重复 create，理论上可能
-// 误回收仍存活的 wrapper 租约。正常运行中一个 PVC/rootPath 同时只有一个创建者，
-// 由上层调度保证不会并发重复 create，故该窗口不与之重叠；回收本身在 m.mu 下串行，
-// 与 Acquire 对 m.held 的增删互斥。若将来放开同一 rootPath 的并发创建，需在回收前
-// 追加 wrapper 存活性/进程身份校验（可复用 ProcessChecker 思路）。
+// 前提与约束：孤立判定只看“运行态目录不存在”，不额外校验 wrapper 存活。acquired
+// 阶段尚未 BeginCreate，lease.json 与内存租约都没有记录 wrapper 的 PID/starttime，
+// 因此这里无法像 Recover 那样用 ProcessChecker 校验进程身份。该窗口（acquired 且
+// 尚未首次 saveState）内若同一 rootPath 被并发重复 create，理论上可能误回收仍存活
+// 的 wrapper 租约。正常运行中一个 PVC/rootPath 同时只有一个创建者，由上层调度保证
+// 不会并发重复 create，故该窗口不与之重叠；回收本身在 m.mu 下串行，与 Acquire 对
+// m.held 的增删互斥。该约束已固化在 docs/user-guide/deployment.md；若将来放开同一
+// rootPath 的并发创建，必须先为 acquired 阶段持久化 wrapper 身份并在此校验存活。
 // 相关回归用例见 lease_test.go 的同 daemon / 跨重启孤立与“运行态曾落盘仍受保护”三组。
 func (m *LeaseManager) reclaimOrphanHeld(rootPath string) (bool, error) {
 	m.mu.Lock()
