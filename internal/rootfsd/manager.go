@@ -115,6 +115,8 @@ func NewManager(opts ManagerOptions) *Manager {
 
 // Reconcile 在 rootfsd 重启后根据 runtime state 与租约元数据恢复或清理未完成事务。
 func (m *Manager) Reconcile(ctx context.Context, runtimeRoot string, cleaner RecoveryCleaner) error {
+	// 让租约管理器获知运行态根目录，以便回收“取租约后、运行态落盘前退出”的孤立租约。
+	m.leases.setRuntimeRoot(runtimeRoot)
 	return (Reconciler{
 		RuntimeRoot: runtimeRoot,
 		Leases:      m.leases,
