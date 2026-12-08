@@ -291,13 +291,7 @@ func TestManagerReconcileBlocksNewWriterOnCorruptRuntimeState(t *testing.T) {
 			if _, err := restarted.ResolveRootfs(ctx, second); err == nil || !strings.Contains(err.Error(), "recovery_incomplete") {
 				t.Fatalf("expected new writer to be rejected with recovery_incomplete, got %v", err)
 			}
-			after, err := os.ReadFile(leasePath)
-			if err != nil {
-				t.Fatalf("read lease.json after rejected write: %v", err)
-			}
-			if !bytes.Equal(after, originalLease) {
-				t.Fatalf("lease.json was overwritten while ownership was unconfirmed:\nbefore=%s\nafter=%s", originalLease, after)
-			}
+			assertLeaseUnchanged(t, leasePath, originalLease)
 		})
 	}
 }
@@ -316,98 +310,141 @@ func TestReview33MarkerWriteFailureMustStayBlocked(t *testing.T) {
 			name = "restarted-manager"
 		}
 		t.Run(name, func(t *testing.T) {
-			ctx := context.Background()
-			tmp := t.TempDir()
-			pod := testPodRootfs(tmp)
-			manager := NewManager(ManagerOptions{NodeName: "gpu-node-1"})
-			if err := manager.RegisterPod(ctx, pod); err != nil {
-				t.Fatalf("RegisterPod: %v", err)
-			}
-			req := resolveRequest(pod, "active-container")
-			req.Snapshotter = "overlayfs"
-			req.RootfsChainID = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-			resp, err := manager.ResolveRootfs(ctx, req)
-			if err != nil {
-				t.Fatalf("ResolveRootfs: %v", err)
-			}
-			rootPath := filepath.Join(tmp, "containers", "dev")
-			runtimeRoot := filepath.Join(t.TempDir(), "runtime")
-			if err := rootfsstate.Save(runtimeRoot, "active-container", rootfsstate.State{
-				FormatVersion: rootfsstate.FormatFlatV1, ContainerID: "active-container", LeaseID: resp.LeaseID, Phase: rootfsstate.PhaseCreated,
-				Snapshotter: "overlayfs", RootfsChainID: req.RootfsChainID,
-				MetaDir: filepath.Join(rootPath, "meta"), MergedDir: filepath.Join(runtimeRoot, "active-container", "merged"),
-			}); err != nil {
-				t.Fatalf("Save runtime state: %v", err)
-			}
-			leasePath := filepath.Join(rootPath, "meta", "lease.json")
-			originalLease, err := os.ReadFile(leasePath)
-			if err != nil {
-				t.Fatalf("read lease.json: %v", err)
-			}
-
-			// 健康状态用于验证阻断期间仍能完成恢复与清理。
-			healthyRootPath := filepath.Join(t.TempDir(), "healthy")
-			healthyManager := NewLeaseManager("gpu-node-1", nil)
-			healthy := acquireRecoveryLease(t, healthyManager, healthyRootPath, "healthy-container")
-			writeRecoveryState(t, recoveryStateInput{
-				runtimeRoot: runtimeRoot, containerID: "healthy-container", lease: healthy, rootPath: healthyRootPath,
-				phase: rootfsstate.PhaseDeleting,
-			})
-			abandonLease(t, healthyManager, healthy.LeaseID)
-
-			if err := os.WriteFile(rootfsstate.Path(runtimeRoot, "active-container"), []byte("{"), 0o644); err != nil {
-				t.Fatalf("corrupt runtime state: %v", err)
-			}
-			abandonLease(t, manager.leases, resp.LeaseID)
-
-			manager.writeMarker = failingMarker
-			if err := manager.Reconcile(ctx, runtimeRoot, &fakeRecoveryCleaner{}); err != nil {
-				t.Fatalf("Reconcile: %v", err)
-			}
-			markerPath := filepath.Join(runtimeRoot, recoveryIncompleteMarkerName)
-			if _, err := os.Stat(markerPath); !os.IsNotExist(err) {
-				t.Fatalf("marker must not exist when disk is full, stat err=%v", err)
-			}
-			if _, err := os.Stat(rootfsstate.Path(runtimeRoot, "healthy-container")); !os.IsNotExist(err) {
-				t.Fatalf("healthy state should be recovered and cleaned, stat err=%v", err)
-			}
-
+			fixture := newMarkerFailureFixture(t, failingMarker)
+			assertMarkerNotPersistedAndHealthyRecovered(t, fixture.runtimeRoot)
 			// 删除损坏 state.json，复现评审给出的最小路径：坏文件与标记均不存在。
-			if err := os.Remove(rootfsstate.Path(runtimeRoot, "active-container")); err != nil {
+			if err := os.Remove(rootfsstate.Path(fixture.runtimeRoot, "active-container")); err != nil {
 				t.Fatalf("remove corrupt state: %v", err)
 			}
-
-			second := req
-			second.ContainerID = "second-container"
-			if restart {
-				restarted := NewManager(ManagerOptions{NodeName: "gpu-node-1"})
-				if err := restarted.RegisterPod(ctx, pod); err != nil {
-					t.Fatalf("RegisterPod on restarted manager: %v", err)
-				}
-				restarted.writeMarker = failingMarker
-				if err := restarted.Reconcile(ctx, runtimeRoot, &fakeRecoveryCleaner{}); err != nil {
-					t.Fatalf("Reconcile on restarted manager: %v", err)
-				}
-				if _, err := restarted.ResolveRootfs(ctx, second); err == nil || !strings.Contains(err.Error(), "persistent_upper_in_use") {
-					t.Fatalf("expected restarted manager to reject the second container via lease metadata, got %v", err)
-				}
-			} else {
-				if err := manager.Reconcile(ctx, runtimeRoot, &fakeRecoveryCleaner{}); err != nil {
-					t.Fatalf("Reconcile after removing corrupt state: %v", err)
-				}
-				if _, err := manager.ResolveRootfs(ctx, second); err == nil || !strings.Contains(err.Error(), "recovery_incomplete") {
-					t.Fatalf("expected same manager to stay blocked after marker write failure, got %v", err)
-				}
-			}
-
-			after, err := os.ReadFile(leasePath)
-			if err != nil {
-				t.Fatalf("read lease.json after rejected write: %v", err)
-			}
-			if !bytes.Equal(after, originalLease) {
-				t.Fatalf("lease.json was overwritten while ownership was unconfirmed:\nbefore=%s\nafter=%s", originalLease, after)
-			}
+			assertMarkerFailureKeepsWriterBlocked(t, fixture, failingMarker, restart)
+			assertLeaseUnchanged(t, fixture.leasePath, fixture.originalLease)
 		})
+	}
+}
+
+// markerFailureFixture 汇总「损坏运行态 + 恢复标记写入失败」用例的现场。
+type markerFailureFixture struct {
+	ctx           context.Context
+	pod           PodRootfs
+	manager       *Manager
+	req           apiv1alpha1.ResolveRootfsRequest
+	runtimeRoot   string
+	leasePath     string
+	originalLease []byte
+}
+
+// newMarkerFailureFixture 构造损坏运行态，并在预置一个可恢复的健康租约后触发一次
+// 恢复标记写入失败的协调，返回阻断生效后的现场。
+func newMarkerFailureFixture(t *testing.T, failingMarker func(string, recoveryIncompleteMarker) error) markerFailureFixture {
+	t.Helper()
+	ctx := context.Background()
+	tmp := t.TempDir()
+	pod := testPodRootfs(tmp)
+	manager := NewManager(ManagerOptions{NodeName: "gpu-node-1"})
+	if err := manager.RegisterPod(ctx, pod); err != nil {
+		t.Fatalf("RegisterPod: %v", err)
+	}
+	req := resolveRequest(pod, "active-container")
+	req.Snapshotter = "overlayfs"
+	req.RootfsChainID = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	resp, err := manager.ResolveRootfs(ctx, req)
+	if err != nil {
+		t.Fatalf("ResolveRootfs: %v", err)
+	}
+	rootPath := filepath.Join(tmp, "containers", "dev")
+	runtimeRoot := filepath.Join(t.TempDir(), "runtime")
+	if err := rootfsstate.Save(runtimeRoot, "active-container", rootfsstate.State{
+		FormatVersion: rootfsstate.FormatFlatV1, ContainerID: "active-container", LeaseID: resp.LeaseID, Phase: rootfsstate.PhaseCreated,
+		Snapshotter: "overlayfs", RootfsChainID: req.RootfsChainID,
+		MetaDir: filepath.Join(rootPath, "meta"), MergedDir: filepath.Join(runtimeRoot, "active-container", "merged"),
+	}); err != nil {
+		t.Fatalf("Save runtime state: %v", err)
+	}
+	leasePath := filepath.Join(rootPath, "meta", "lease.json")
+	originalLease, err := os.ReadFile(leasePath)
+	if err != nil {
+		t.Fatalf("read lease.json: %v", err)
+	}
+	seedHealthyRecoveryLease(t, runtimeRoot)
+	if err := os.WriteFile(rootfsstate.Path(runtimeRoot, "active-container"), []byte("{"), 0o644); err != nil {
+		t.Fatalf("corrupt runtime state: %v", err)
+	}
+	abandonLease(t, manager.leases, resp.LeaseID)
+	manager.writeMarker = failingMarker
+	if err := manager.Reconcile(ctx, runtimeRoot, &fakeRecoveryCleaner{}); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	return markerFailureFixture{
+		ctx: ctx, pod: pod, manager: manager, req: req,
+		runtimeRoot: runtimeRoot, leasePath: leasePath, originalLease: originalLease,
+	}
+}
+
+// seedHealthyRecoveryLease 预置一个 PhaseDeleting 的健康租约，用于验证阻断期间
+// 恢复与清理仍可完成。
+func seedHealthyRecoveryLease(t *testing.T, runtimeRoot string) {
+	t.Helper()
+	healthyRootPath := filepath.Join(t.TempDir(), "healthy")
+	healthyManager := NewLeaseManager("gpu-node-1", nil)
+	healthy := acquireRecoveryLease(t, healthyManager, healthyRootPath, "healthy-container")
+	writeRecoveryState(t, recoveryStateInput{
+		runtimeRoot: runtimeRoot, containerID: "healthy-container", lease: healthy, rootPath: healthyRootPath,
+		phase: rootfsstate.PhaseDeleting,
+	})
+	abandonLease(t, healthyManager, healthy.LeaseID)
+}
+
+// assertMarkerNotPersistedAndHealthyRecovered 校验磁盘写满时标记不落盘，且健康
+// 租约仍被正常恢复清理。
+func assertMarkerNotPersistedAndHealthyRecovered(t *testing.T, runtimeRoot string) {
+	t.Helper()
+	markerPath := filepath.Join(runtimeRoot, recoveryIncompleteMarkerName)
+	if _, err := os.Stat(markerPath); !os.IsNotExist(err) {
+		t.Fatalf("marker must not exist when disk is full, stat err=%v", err)
+	}
+	if _, err := os.Stat(rootfsstate.Path(runtimeRoot, "healthy-container")); !os.IsNotExist(err) {
+		t.Fatalf("healthy state should be recovered and cleaned, stat err=%v", err)
+	}
+}
+
+// assertMarkerFailureKeepsWriterBlocked 校验坏文件与标记均不存在时准入仍保持阻断：
+// 同一 Manager 依赖内存重试证据，重启后的 Manager 依赖 lease.json 持久证据。
+func assertMarkerFailureKeepsWriterBlocked(t *testing.T, fixture markerFailureFixture, failingMarker func(string, recoveryIncompleteMarker) error, restart bool) {
+	t.Helper()
+	second := fixture.req
+	second.ContainerID = "second-container"
+	manager := fixture.manager
+	if restart {
+		manager = NewManager(ManagerOptions{NodeName: "gpu-node-1"})
+		if err := manager.RegisterPod(fixture.ctx, fixture.pod); err != nil {
+			t.Fatalf("RegisterPod on restarted manager: %v", err)
+		}
+		manager.writeMarker = failingMarker
+	}
+	if err := manager.Reconcile(fixture.ctx, fixture.runtimeRoot, &fakeRecoveryCleaner{}); err != nil {
+		t.Fatalf("Reconcile after removing corrupt state: %v", err)
+	}
+	_, err := manager.ResolveRootfs(fixture.ctx, second)
+	if restart {
+		if err == nil || !strings.Contains(err.Error(), "persistent_upper_in_use") {
+			t.Fatalf("expected restarted manager to reject the second container via lease metadata, got %v", err)
+		}
+		return
+	}
+	if err == nil || !strings.Contains(err.Error(), "recovery_incomplete") {
+		t.Fatalf("expected same manager to stay blocked after marker write failure, got %v", err)
+	}
+}
+
+// assertLeaseUnchanged 校验被拒绝的写入没有覆盖已有 lease.json 的所有权证据。
+func assertLeaseUnchanged(t *testing.T, leasePath string, original []byte) {
+	t.Helper()
+	after, err := os.ReadFile(leasePath)
+	if err != nil {
+		t.Fatalf("read lease.json after rejected write: %v", err)
+	}
+	if !bytes.Equal(after, original) {
+		t.Fatalf("lease.json was overwritten while ownership was unconfirmed:\nbefore=%s\nafter=%s", original, after)
 	}
 }
 
