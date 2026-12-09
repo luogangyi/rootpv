@@ -473,6 +473,16 @@ func containsError(err error, text string) bool {
 	return err != nil && strings.Contains(err.Error(), text)
 }
 
+// assertAdmissionRejected 断言新租约因指定原因被拒绝，避免重复展开 Acquire 模板。
+func assertAdmissionRejected(t *testing.T, leases *LeaseManager, rootPath, containerID, reason string) {
+	t.Helper()
+	if _, err := leases.Acquire(
+		context.Background(), recoveryAcquireRequest(rootPath, containerID),
+	); !containsError(err, reason) {
+		t.Fatalf("expected admission blocked by %q, got %v", reason, err)
+	}
+}
+
 func TestKataRecoveryRetainsLeaseWhileEitherShimOwnerLives(t *testing.T) {
 	state := rootfsstate.State{FormatVersion: rootfsstate.FormatShimV1, Phase: rootfsstate.PhaseDeleting, Wrapper: rootfsstate.ProcessIdentity{PID: 1, StartTime: 11}, Shim: rootfsstate.ProcessIdentity{PID: 2, StartTime: 22}}
 	for _, owner := range []rootfsstate.ProcessIdentity{state.Wrapper, state.Shim} {
@@ -706,16 +716,8 @@ func TestReconcileBlocksAdmissionUntilMarkerRemoved(t *testing.T) {
 	}
 	// 真实守护进程只有一个租约管理器，准入阻断对同一实例的所有新写者生效。
 	competitor := reconciler.Leases
-	if _, err := competitor.Acquire(
-		context.Background(), recoveryAcquireRequest(rootPath, "other-container"),
-	); !containsError(err, "recovery_incomplete") {
-		t.Fatalf("expected new lease to be blocked, got %v", err)
-	}
-	if _, err := competitor.Acquire(
-		context.Background(), recoveryAcquireRequest(rootPath, "other-container"),
-	); !containsError(err, "recovery_incomplete") {
-		t.Fatalf("expected repeated new lease to be blocked, got %v", err)
-	}
+	assertAdmissionRejected(t, competitor, rootPath, "other-container", "recovery_incomplete")
+	assertAdmissionRejected(t, competitor, rootPath, "other-container", "recovery_incomplete")
 	if after, err := os.ReadFile(leasePath); err != nil || string(after) != string(originalLease) {
 		t.Fatalf("lease.json overwritten under blocked admission: %v %s", err, after)
 	}
@@ -727,11 +729,7 @@ func TestReconcileBlocksAdmissionUntilMarkerRemoved(t *testing.T) {
 	if err := reconciler.Reconcile(context.Background()); err != nil {
 		t.Fatalf("Reconcile after removing corrupt state: %v", err)
 	}
-	if _, err := competitor.Acquire(
-		context.Background(), recoveryAcquireRequest(rootPath, "other-container"),
-	); !containsError(err, "recovery_incomplete") {
-		t.Fatalf("expected admission to stay blocked while marker present, got %v", err)
-	}
+	assertAdmissionRejected(t, competitor, rootPath, "other-container", "recovery_incomplete")
 
 	// 人工确认写层无人使用后移除标记，准入恢复。用全新 rootPath 验证闸门已放开；
 	// 原 rootPath 仍保留未释放的 lease.json，由持久证据继续拒绝覆盖。
@@ -747,9 +745,5 @@ func TestReconcileBlocksAdmissionUntilMarkerRemoved(t *testing.T) {
 	); err != nil {
 		t.Fatalf("expected admission to resume after marker removal, got %v", err)
 	}
-	if _, err := competitor.Acquire(
-		context.Background(), recoveryAcquireRequest(rootPath, "other-container"),
-	); !containsError(err, "persistent_upper_in_use") {
-		t.Fatalf("expected active lease.json to keep the original rootfs protected, got %v", err)
-	}
+	assertAdmissionRejected(t, competitor, rootPath, "other-container", "persistent_upper_in_use")
 }
