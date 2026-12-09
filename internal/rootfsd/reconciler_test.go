@@ -675,7 +675,7 @@ func TestScanRuntimeStatesReturnsReadError(t *testing.T) {
 	}
 }
 
-// TestReconcileBlocksAdmissionUntilMarkerRemoved 覆盖 P1 回归：恢复阶段遇到无法
+// TestReconcileBlocksAdmissionUntilMarkerRemoved 验证准入阻断：恢复阶段遇到无法
 // 判定所属写层的损坏状态时，必须拒绝新租约，即使坏文件事后被删除也不能放开，
 // 直到人工删除 .recovery-incomplete 标记确认写层无人使用。
 func TestReconcileBlocksAdmissionUntilMarkerRemoved(t *testing.T) {

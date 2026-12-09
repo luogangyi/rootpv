@@ -291,6 +291,12 @@ func (m *LeaseManager) Acquire(ctx context.Context, req LeaseAcquireRequest) (le
 	}
 	// 周期 Reconcile 与 create 并发运行，可能在入口检查之后才置位准入阻断。
 	// 在真正写入新的 lease.json 前持锁再校验一次，避免阻断生效后仍落下新租约。
+	//
+	// 取舍说明：这里在持有全局 m.mu 期间完成 writeJSONAtomic（磁盘写入与 fsync）。
+	// 这是有意为之——把“复检 admissionBlocked”和“落盘 lease.json、登记 held”
+	// 放在同一临界区，才能关闭二者之间的 TOCTOU 窗口（否则阻断可能在复检通过、
+	// 落盘之前插入，让已被阻断的写层仍被覆盖）。代价是写盘期间串行化、牺牲部分
+	// 吞吐；该路径只在容器创建时触发，频率低，故以吞吐换 TOCTOU 安全。
 	m.mu.Lock()
 	if m.admissionBlocked {
 		reason := m.admissionReason
@@ -707,6 +713,11 @@ func (m *LeaseManager) lockRootfs(file *os.File, rootPath string) error {
 // rootPath 的并发创建，必须先为 acquired 阶段持久化 wrapper 身份并在此校验存活。
 // 相关回归用例见 lease_test.go 的同 daemon / 跨重启孤立与“运行态曾落盘仍受保护”三组。
 func (m *LeaseManager) reclaimOrphanHeld(rootPath string) (bool, error) {
+	// 取舍说明：整个回收（含 writeJSONAtomic 与 releaseLeaseFile 关 fd）都在 m.mu
+	// 下串行执行，是有意为之——回收需要读改写 m.held 并落盘 lease.json，必须与
+	// Acquire 的登记/复检互斥，否则并发 create 可能观察到中间态而覆盖写层，形成
+	// TOCTOU。代价是锁内发生磁盘 IO、牺牲部分吞吐；回收仅在 create 遇到疑似孤立
+	// 租约时触发，频率低，故以吞吐换 TOCTOU 安全。
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for leaseID, lease := range m.held {

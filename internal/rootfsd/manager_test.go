@@ -235,9 +235,9 @@ func TestManagerFlatResolveHoldsLeaseUntilRelease(t *testing.T) {
 	}
 }
 
-// TestManagerReconcileBlocksNewWriterOnCorruptRuntimeState 覆盖 luogangyi 指出的
-// P1 回归：守护进程重启后若活动 state 损坏或版本未知，Reconcile 不能再放任第二个
-// 容器对同一写层取得新租约并覆盖 lease.json；必须 fail-closed 直到人工确认。
+// TestManagerReconcileBlocksNewWriterOnCorruptRuntimeState 验证 fail-closed 恢复：
+// 守护进程重启后若活动 state 损坏或版本未知，Reconcile 不能再放任第二个容器对同一
+// 写层取得新租约并覆盖 lease.json；必须 fail-closed 直到人工确认。
 func TestManagerReconcileBlocksNewWriterOnCorruptRuntimeState(t *testing.T) {
 	corruptPayloads := map[string][]byte{
 		"corrupt-json":   []byte("{"),
@@ -296,11 +296,11 @@ func TestManagerReconcileBlocksNewWriterOnCorruptRuntimeState(t *testing.T) {
 	}
 }
 
-// TestReview33MarkerWriteFailureMustStayBlocked 覆盖 luogangyi 的 P2 评审：当恢复
+// TestMarkerWriteFailureKeepsWriterBlocked 验证恢复标记落盘失败时的准入阻断：当恢复
 // 标记因磁盘故障（ENOSPC）无法落盘时，下一轮协调不能仅因坏文件与标记都不存在就
 // 自动放开准入。同一 Manager 需重试落盘并保持阻断；进程重启后则改由 lease.json
 // 这一可靠持久证据继续拒绝覆盖写层。
-func TestReview33MarkerWriteFailureMustStayBlocked(t *testing.T) {
+func TestMarkerWriteFailureKeepsWriterBlocked(t *testing.T) {
 	failingMarker := func(string, recoveryIncompleteMarker) error {
 		return &os.PathError{Op: "write", Path: recoveryIncompleteMarkerName, Err: syscall.ENOSPC}
 	}
@@ -312,7 +312,7 @@ func TestReview33MarkerWriteFailureMustStayBlocked(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			fixture := newMarkerFailureFixture(t, failingMarker)
 			assertMarkerNotPersistedAndHealthyRecovered(t, fixture.runtimeRoot)
-			// 删除损坏 state.json，复现评审给出的最小路径：坏文件与标记均不存在。
+			// 删除损坏 state.json，复现最小路径：坏文件与标记均不存在。
 			if err := os.Remove(rootfsstate.Path(fixture.runtimeRoot, "active-container")); err != nil {
 				t.Fatalf("remove corrupt state: %v", err)
 			}

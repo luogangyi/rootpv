@@ -304,7 +304,7 @@ func readLeaseMetadata(t *testing.T, root string) LeaseMetadata {
 	return metadata
 }
 
-// TestAcquireReclaimsOrphanLeaseExitedBeforeRuntimeState 覆盖 luogangyi 指出的 P1：
+// TestAcquireReclaimsOrphanLeaseExitedBeforeRuntimeState 验证孤立租约回收：
 // 同一守护进程内，wrapper 取得租约后、首次落盘运行态前退出，租约仍留在 held 并
 // 持有 flock。后续对同一写层的创建必须能回收该孤立租约并成功，而不是因为自己的
 // 旧 fd 而永久返回 persistent_upper_in_use。
