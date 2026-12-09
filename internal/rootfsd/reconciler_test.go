@@ -717,7 +717,6 @@ func TestReconcileBlocksAdmissionUntilMarkerRemoved(t *testing.T) {
 	// 真实守护进程只有一个租约管理器，准入阻断对同一实例的所有新写者生效。
 	competitor := reconciler.Leases
 	assertAdmissionRejected(t, competitor, rootPath, "other-container", "recovery_incomplete")
-	assertAdmissionRejected(t, competitor, rootPath, "other-container", "recovery_incomplete")
 	if after, err := os.ReadFile(leasePath); err != nil || string(after) != string(originalLease) {
 		t.Fatalf("lease.json overwritten under blocked admission: %v %s", err, after)
 	}
