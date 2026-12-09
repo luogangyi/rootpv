@@ -796,7 +796,10 @@ func (m *LeaseManager) ensureNoConflictingLease(rootPath string) error {
 			return nil
 		}
 	}
-	return fmt.Errorf("persistent_upper_in_use: previous lease %q for container %q is not released (phase %q)", metadata.LeaseID, metadata.ContainerID, metadata.Phase)
+	return fmt.Errorf(
+		"persistent_upper_in_use: previous lease %q for container %q is not released (phase %q)",
+		metadata.LeaseID, metadata.ContainerID, metadata.Phase,
+	)
 }
 
 func ensureBaseMetadata(rootPath, snapshotter, rootfsChainID, policy string) error {

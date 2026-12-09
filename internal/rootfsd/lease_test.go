@@ -384,7 +384,7 @@ func TestAcquireKeepsProtectionWhenRuntimeStateWasPersisted(t *testing.T) {
 				t.Fatalf("Acquire: %v", err)
 			}
 			// 运行态目录由首次 saveState 创建：它存在即说明运行态曾经落盘。
-			if err := os.MkdirAll(filepath.Join(runtimeRoot, "container-1"), 0o755); err != nil {
+			if err := os.MkdirAll(filepath.Join(runtimeRoot, "container-1"), testDirMode); err != nil {
 				t.Fatal(err)
 			}
 			original := readLeaseMetadata(t, root)
@@ -394,7 +394,8 @@ func TestAcquireKeepsProtectionWhenRuntimeStateWasPersisted(t *testing.T) {
 				manager = NewLeaseManager("node-1", nil)
 				manager.setRuntimeRoot(runtimeRoot)
 			}
-			if _, err := manager.Acquire(context.Background(), req); err == nil || !strings.Contains(err.Error(), "persistent_upper_in_use") {
+			if _, err := manager.Acquire(context.Background(), req); err == nil ||
+				!strings.Contains(err.Error(), "persistent_upper_in_use") {
 				t.Fatalf("expected persisted runtime state to keep the write layer protected, got %v", err)
 			}
 			if after := readLeaseMetadata(t, root); after.LeaseID != original.LeaseID || after.Phase != original.Phase {

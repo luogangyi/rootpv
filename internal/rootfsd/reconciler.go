@@ -115,7 +115,10 @@ func (r Reconciler) enforceRecoveryAdmission(corruptStates []string) {
 		// 先阻断并保留证据，再落盘；即便落盘失败也不会丢失阻断。
 		r.Leases.blockAdmissionWithUnpersistedEvidence(marker, reason)
 		if err := r.persistRecoveryMarker(markerPath, marker); err != nil {
-			log.Printf("rootfsd: cannot persist recovery-incomplete marker %s: %v; keeping new leases blocked and will retry", markerPath, err)
+			log.Printf(
+				"rootfsd: cannot persist recovery-incomplete marker %s: %v; keeping new leases blocked and will retry",
+				markerPath, err,
+			)
 			return
 		}
 		r.Leases.markAdmissionEvidencePersisted()

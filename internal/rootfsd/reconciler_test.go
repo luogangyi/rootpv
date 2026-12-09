@@ -609,10 +609,10 @@ func TestScanRuntimeStatesSkipsCorruptState(t *testing.T) {
 		t.Fatalf("Save valid state: %v", err)
 	}
 	corruptDir := filepath.Join(runtimeRoot, "corrupt")
-	if err := os.MkdirAll(corruptDir, 0o755); err != nil {
+	if err := os.MkdirAll(corruptDir, testDirMode); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(corruptDir, "state.json"), []byte("{"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(corruptDir, "state.json"), []byte("{"), testFileMode); err != nil {
 		t.Fatal(err)
 	}
 
@@ -641,12 +641,12 @@ func TestScanRuntimeStatesSkipsIncompatibleVersion(t *testing.T) {
 		t.Fatalf("Save valid state: %v", err)
 	}
 	incompatibleDir := filepath.Join(runtimeRoot, "incompatible")
-	if err := os.MkdirAll(incompatibleDir, 0o755); err != nil {
+	if err := os.MkdirAll(incompatibleDir, testDirMode); err != nil {
 		t.Fatal(err)
 	}
 	// 合法 JSON，但 format_version 不受支持，命中 Validate 分支。
 	payload := []byte(`{"format_version":"unsupported-runtime-v9","container_id":"incompatible"}`)
-	if err := os.WriteFile(filepath.Join(incompatibleDir, "state.json"), payload, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(incompatibleDir, "state.json"), payload, testFileMode); err != nil {
 		t.Fatal(err)
 	}
 
@@ -666,7 +666,7 @@ func TestScanRuntimeStatesSkipsIncompatibleVersion(t *testing.T) {
 // 静默跳过，避免掩盖运行时目录的权限或磁盘异常。
 func TestScanRuntimeStatesReturnsReadError(t *testing.T) {
 	runtimeRoot := filepath.Join(t.TempDir(), "runtime")
-	if err := os.MkdirAll(filepath.Join(runtimeRoot, "broken", "state.json"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(runtimeRoot, "broken", "state.json"), testDirMode); err != nil {
 		t.Fatal(err)
 	}
 
@@ -692,7 +692,7 @@ func TestReconcileBlocksAdmissionUntilMarkerRemoved(t *testing.T) {
 		t.Fatalf("read lease.json: %v", err)
 	}
 	statePath := rootfsstate.Path(runtimeRoot, "container-id")
-	if err := os.WriteFile(statePath, []byte("{"), 0o644); err != nil {
+	if err := os.WriteFile(statePath, []byte("{"), testFileMode); err != nil {
 		t.Fatalf("corrupt state: %v", err)
 	}
 
@@ -706,10 +706,14 @@ func TestReconcileBlocksAdmissionUntilMarkerRemoved(t *testing.T) {
 	}
 	// 真实守护进程只有一个租约管理器，准入阻断对同一实例的所有新写者生效。
 	competitor := reconciler.Leases
-	if _, err := competitor.Acquire(context.Background(), recoveryAcquireRequest(rootPath, "other-container")); !containsError(err, "recovery_incomplete") {
+	if _, err := competitor.Acquire(
+		context.Background(), recoveryAcquireRequest(rootPath, "other-container"),
+	); !containsError(err, "recovery_incomplete") {
 		t.Fatalf("expected new lease to be blocked, got %v", err)
 	}
-	if _, err := competitor.Acquire(context.Background(), recoveryAcquireRequest(rootPath, "other-container")); !containsError(err, "recovery_incomplete") {
+	if _, err := competitor.Acquire(
+		context.Background(), recoveryAcquireRequest(rootPath, "other-container"),
+	); !containsError(err, "recovery_incomplete") {
 		t.Fatalf("expected repeated new lease to be blocked, got %v", err)
 	}
 	if after, err := os.ReadFile(leasePath); err != nil || string(after) != string(originalLease) {
@@ -723,7 +727,9 @@ func TestReconcileBlocksAdmissionUntilMarkerRemoved(t *testing.T) {
 	if err := reconciler.Reconcile(context.Background()); err != nil {
 		t.Fatalf("Reconcile after removing corrupt state: %v", err)
 	}
-	if _, err := competitor.Acquire(context.Background(), recoveryAcquireRequest(rootPath, "other-container")); !containsError(err, "recovery_incomplete") {
+	if _, err := competitor.Acquire(
+		context.Background(), recoveryAcquireRequest(rootPath, "other-container"),
+	); !containsError(err, "recovery_incomplete") {
 		t.Fatalf("expected admission to stay blocked while marker present, got %v", err)
 	}
 
@@ -736,10 +742,14 @@ func TestReconcileBlocksAdmissionUntilMarkerRemoved(t *testing.T) {
 		t.Fatalf("Reconcile after removing marker: %v", err)
 	}
 	freshRootPath := filepath.Join(t.TempDir(), "persistent-fresh")
-	if _, err := competitor.Acquire(context.Background(), recoveryAcquireRequest(freshRootPath, "fresh-container")); err != nil {
+	if _, err := competitor.Acquire(
+		context.Background(), recoveryAcquireRequest(freshRootPath, "fresh-container"),
+	); err != nil {
 		t.Fatalf("expected admission to resume after marker removal, got %v", err)
 	}
-	if _, err := competitor.Acquire(context.Background(), recoveryAcquireRequest(rootPath, "other-container")); !containsError(err, "persistent_upper_in_use") {
+	if _, err := competitor.Acquire(
+		context.Background(), recoveryAcquireRequest(rootPath, "other-container"),
+	); !containsError(err, "persistent_upper_in_use") {
 		t.Fatalf("expected active lease.json to keep the original rootfs protected, got %v", err)
 	}
 }

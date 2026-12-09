@@ -262,8 +262,11 @@ func TestManagerReconcileBlocksNewWriterOnCorruptRuntimeState(t *testing.T) {
 			rootPath := filepath.Join(tmp, "containers", "dev")
 			runtimeRoot := filepath.Join(t.TempDir(), "runtime")
 			if err := rootfsstate.Save(runtimeRoot, "container-id", rootfsstate.State{
-				FormatVersion: rootfsstate.FormatFlatV1, ContainerID: "container-id", LeaseID: resp.LeaseID, Phase: rootfsstate.PhaseCreated,
-				Snapshotter: "overlayfs", RootfsChainID: req.RootfsChainID,
+				FormatVersion: rootfsstate.FormatFlatV1,
+				ContainerID:   "container-id",
+				LeaseID:       resp.LeaseID,
+				Phase:         rootfsstate.PhaseCreated,
+				Snapshotter:   "overlayfs", RootfsChainID: req.RootfsChainID,
 				MetaDir: filepath.Join(rootPath, "meta"), MergedDir: filepath.Join(runtimeRoot, "container-id", "merged"),
 			}); err != nil {
 				t.Fatalf("Save runtime state: %v", err)
@@ -273,7 +276,7 @@ func TestManagerReconcileBlocksNewWriterOnCorruptRuntimeState(t *testing.T) {
 			if err != nil {
 				t.Fatalf("read lease.json: %v", err)
 			}
-			if err := os.WriteFile(rootfsstate.Path(runtimeRoot, "container-id"), payload, 0o644); err != nil {
+			if err := os.WriteFile(rootfsstate.Path(runtimeRoot, "container-id"), payload, testFileMode); err != nil {
 				t.Fatalf("corrupt runtime state: %v", err)
 			}
 			abandonLease(t, manager.leases, resp.LeaseID)
@@ -288,7 +291,8 @@ func TestManagerReconcileBlocksNewWriterOnCorruptRuntimeState(t *testing.T) {
 
 			second := req
 			second.ContainerID = "container-id-2"
-			if _, err := restarted.ResolveRootfs(ctx, second); err == nil || !strings.Contains(err.Error(), "recovery_incomplete") {
+			if _, err := restarted.ResolveRootfs(ctx, second); err == nil ||
+				!strings.Contains(err.Error(), "recovery_incomplete") {
 				t.Fatalf("expected new writer to be rejected with recovery_incomplete, got %v", err)
 			}
 			assertLeaseUnchanged(t, leasePath, originalLease)
@@ -335,7 +339,10 @@ type markerFailureFixture struct {
 
 // newMarkerFailureFixture 构造损坏运行态，并在预置一个可恢复的健康租约后触发一次
 // 恢复标记写入失败的协调，返回阻断生效后的现场。
-func newMarkerFailureFixture(t *testing.T, failingMarker func(string, recoveryIncompleteMarker) error) markerFailureFixture {
+func newMarkerFailureFixture(
+	t *testing.T,
+	failingMarker func(string, recoveryIncompleteMarker) error,
+) markerFailureFixture {
 	t.Helper()
 	ctx := context.Background()
 	tmp := t.TempDir()
@@ -354,8 +361,11 @@ func newMarkerFailureFixture(t *testing.T, failingMarker func(string, recoveryIn
 	rootPath := filepath.Join(tmp, "containers", "dev")
 	runtimeRoot := filepath.Join(t.TempDir(), "runtime")
 	if err := rootfsstate.Save(runtimeRoot, "active-container", rootfsstate.State{
-		FormatVersion: rootfsstate.FormatFlatV1, ContainerID: "active-container", LeaseID: resp.LeaseID, Phase: rootfsstate.PhaseCreated,
-		Snapshotter: "overlayfs", RootfsChainID: req.RootfsChainID,
+		FormatVersion: rootfsstate.FormatFlatV1,
+		ContainerID:   "active-container",
+		LeaseID:       resp.LeaseID,
+		Phase:         rootfsstate.PhaseCreated,
+		Snapshotter:   "overlayfs", RootfsChainID: req.RootfsChainID,
 		MetaDir: filepath.Join(rootPath, "meta"), MergedDir: filepath.Join(runtimeRoot, "active-container", "merged"),
 	}); err != nil {
 		t.Fatalf("Save runtime state: %v", err)
@@ -366,7 +376,7 @@ func newMarkerFailureFixture(t *testing.T, failingMarker func(string, recoveryIn
 		t.Fatalf("read lease.json: %v", err)
 	}
 	seedHealthyRecoveryLease(t, runtimeRoot)
-	if err := os.WriteFile(rootfsstate.Path(runtimeRoot, "active-container"), []byte("{"), 0o644); err != nil {
+	if err := os.WriteFile(rootfsstate.Path(runtimeRoot, "active-container"), []byte("{"), testFileMode); err != nil {
 		t.Fatalf("corrupt runtime state: %v", err)
 	}
 	abandonLease(t, manager.leases, resp.LeaseID)
@@ -409,7 +419,12 @@ func assertMarkerNotPersistedAndHealthyRecovered(t *testing.T, runtimeRoot strin
 
 // assertMarkerFailureKeepsWriterBlocked 校验坏文件与标记均不存在时准入仍保持阻断：
 // 同一 Manager 依赖内存重试证据，重启后的 Manager 依赖 lease.json 持久证据。
-func assertMarkerFailureKeepsWriterBlocked(t *testing.T, fixture markerFailureFixture, failingMarker func(string, recoveryIncompleteMarker) error, restart bool) {
+func assertMarkerFailureKeepsWriterBlocked(
+	t *testing.T,
+	fixture markerFailureFixture,
+	failingMarker func(string, recoveryIncompleteMarker) error,
+	restart bool,
+) {
 	t.Helper()
 	second := fixture.req
 	second.ContainerID = "second-container"
