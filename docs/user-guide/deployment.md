@@ -204,6 +204,36 @@ spec.runtimeClassName: kata-qemu。Kata 由原 RuntimeClass 保留节点选择�
 完整 Kata 测试清单与重建检查见 [Kata 使用指南](kata-qemu.md)，支持边界见
 [兼容性方案](../design/04-compatibility-validation-plan.md)。
 
+## 故障恢复：准入阻断与 `.recovery-incomplete` 标记
+
+rootfsd 在恢复时若检测到运行态（`state.json`）损坏或版本/字段不合法，或无法确认
+持久写层所有权，会进入 fail-closed：阻断该节点上**所有**持久写层的新租约创建，并尝试
+落盘标记文件 `<RuntimeRoot>/.recovery-incomplete`（默认 `/run/rootpv/rootfs/.recovery-incomplete`）。
+已被阻断时，日志会打印类似 `rootfsd: new leases blocked by ...` 的信息。
+
+阻断为节点级（`LeaseManager` 为节点单例），影响该节点上新持久化容器的创建，已运行容器不受影响。
+恢复须人工确认后删除标记，**删除前必须确认相关写层确实无人使用**：
+
+1. 停止引用该持久写层的业务 Pod，确认没有进行中的写入或创建。
+2. 定位并修复/移除损坏的运行态条目（`<RuntimeRoot>/<containerID>/state.json`），必要时核对对应 PVC。
+3. 在对应节点以 root 删除标记，然后等待下一次 reconcile（默认每 30 秒）或重启 rootfsd：
+
+```bash
+rm -f /run/rootpv/rootfs/.recovery-incomplete
+```
+
+若标记落盘失败（如磁盘满 ENOSPC），rootfsd 会保留内存中的阻断证据并在下一轮重试写入，
+期间继续阻断新租约；处理磁盘问题后可先重建标记、再按上述流程人工确认后删除。
+在未确认写层无人使用前删除标记，可能导致多写者并发写同一 upper，造成数据损坏。
+
+### 并发约束：同一持久写层同一时刻只允许一个创建者
+
+同一个 PVC/`rootPath` 在任意时刻只允许一个创建请求，由上层调度（containerd snapshotter
+按 key 串行）保证，rootfsd 不并发处理同一 `rootPath` 的重复 create。孤立租约回收依赖该
+前提：在“取得租约、但尚未首次写入运行态”的窗口内，rootfsd 只能依据运行态目录不存在来
+判定租约已无主（该阶段尚未记录 wrapper 进程身份，无法做进程存活校验）。若绕过上层调度
+并发创建同一 `rootPath`，理论上可能误回收仍存活的租约，导致同一 upper 出现并发写者。
+
 ## 卸载与节点配置清理
 
 先删除所有 RootPV workload，确认 runtime state、merged 挂载和 PVC 租约已释放，

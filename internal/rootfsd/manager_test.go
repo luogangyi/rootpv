@@ -13,6 +13,7 @@
 package rootfsd
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -20,11 +21,13 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	apiv1alpha1 "gitcode.com/openFuyao/rootpv/internal/apis/rootfs/v1alpha1"
 	"gitcode.com/openFuyao/rootpv/internal/rootfs"
+	"gitcode.com/openFuyao/rootpv/internal/rootfsstate"
 )
 
 const (
@@ -229,6 +232,234 @@ func TestManagerFlatResolveHoldsLeaseUntilRelease(t *testing.T) {
 	}
 	if _, err := manager.ReleaseRootfs(context.Background(), apiv1alpha1.ReleaseRootfsRequest{LeaseID: resp.LeaseID}); err != nil {
 		t.Fatalf("idempotent ReleaseRootfs: %v", err)
+	}
+}
+
+// TestManagerReconcileBlocksNewWriterOnCorruptRuntimeState 验证 fail-closed 恢复：
+// 守护进程重启后若活动 state 损坏或版本未知，Reconcile 不能再放任第二个容器对同一
+// 写层取得新租约并覆盖 lease.json；必须 fail-closed 直到人工确认。
+func TestManagerReconcileBlocksNewWriterOnCorruptRuntimeState(t *testing.T) {
+	corruptPayloads := map[string][]byte{
+		"corrupt-json":   []byte("{"),
+		"unknown-format": []byte(`{"format_version":"unsupported-runtime-v9","container_id":"container-id"}`),
+	}
+	for name, payload := range corruptPayloads {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			tmp := t.TempDir()
+			pod := testPodRootfs(tmp)
+			manager := NewManager(ManagerOptions{NodeName: "gpu-node-1"})
+			if err := manager.RegisterPod(ctx, pod); err != nil {
+				t.Fatalf("RegisterPod: %v", err)
+			}
+			req := resolveRequest(pod, "container-id")
+			req.Snapshotter = "overlayfs"
+			req.RootfsChainID = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+			resp, err := manager.ResolveRootfs(ctx, req)
+			if err != nil {
+				t.Fatalf("ResolveRootfs: %v", err)
+			}
+			rootPath := filepath.Join(tmp, "containers", "dev")
+			runtimeRoot := filepath.Join(t.TempDir(), "runtime")
+			if err := rootfsstate.Save(runtimeRoot, "container-id", rootfsstate.State{
+				FormatVersion: rootfsstate.FormatFlatV1,
+				ContainerID:   "container-id",
+				LeaseID:       resp.LeaseID,
+				Phase:         rootfsstate.PhaseCreated,
+				Snapshotter:   "overlayfs", RootfsChainID: req.RootfsChainID,
+				MetaDir: filepath.Join(rootPath, "meta"), MergedDir: filepath.Join(runtimeRoot, "container-id", "merged"),
+			}); err != nil {
+				t.Fatalf("Save runtime state: %v", err)
+			}
+			leasePath := filepath.Join(rootPath, "meta", "lease.json")
+			originalLease, err := os.ReadFile(leasePath)
+			if err != nil {
+				t.Fatalf("read lease.json: %v", err)
+			}
+			if err := os.WriteFile(rootfsstate.Path(runtimeRoot, "container-id"), payload, testFileMode); err != nil {
+				t.Fatalf("corrupt runtime state: %v", err)
+			}
+			abandonLease(t, manager.leases, resp.LeaseID)
+
+			restarted := NewManager(ManagerOptions{NodeName: "gpu-node-1"})
+			if err := restarted.RegisterPod(ctx, pod); err != nil {
+				t.Fatalf("RegisterPod on restarted manager: %v", err)
+			}
+			if err := restarted.Reconcile(ctx, runtimeRoot, &fakeRecoveryCleaner{}); err != nil {
+				t.Fatalf("Reconcile: %v", err)
+			}
+
+			second := req
+			second.ContainerID = "container-id-2"
+			if _, err := restarted.ResolveRootfs(ctx, second); err == nil ||
+				!strings.Contains(err.Error(), "recovery_incomplete") {
+				t.Fatalf("expected new writer to be rejected with recovery_incomplete, got %v", err)
+			}
+			assertLeaseUnchanged(t, leasePath, originalLease)
+		})
+	}
+}
+
+// TestMarkerWriteFailureKeepsWriterBlocked 验证恢复标记落盘失败时的准入阻断：当恢复
+// 标记因磁盘故障（ENOSPC）无法落盘时，下一轮协调不能仅因坏文件与标记都不存在就
+// 自动放开准入。同一 Manager 需重试落盘并保持阻断；进程重启后则改由 lease.json
+// 这一可靠持久证据继续拒绝覆盖写层。
+func TestMarkerWriteFailureKeepsWriterBlocked(t *testing.T) {
+	failingMarker := func(string, recoveryIncompleteMarker) error {
+		return &os.PathError{Op: "write", Path: recoveryIncompleteMarkerName, Err: syscall.ENOSPC}
+	}
+	for _, restart := range []bool{false, true} {
+		name := "same-manager"
+		if restart {
+			name = "restarted-manager"
+		}
+		t.Run(name, func(t *testing.T) {
+			fixture := newMarkerFailureFixture(t, failingMarker)
+			assertMarkerNotPersistedAndHealthyRecovered(t, fixture.runtimeRoot)
+			// 删除损坏 state.json，复现最小路径：坏文件与标记均不存在。
+			if err := os.Remove(rootfsstate.Path(fixture.runtimeRoot, "active-container")); err != nil {
+				t.Fatalf("remove corrupt state: %v", err)
+			}
+			assertMarkerFailureKeepsWriterBlocked(t, fixture, failingMarker, restart)
+			assertLeaseUnchanged(t, fixture.leasePath, fixture.originalLease)
+		})
+	}
+}
+
+// markerFailureFixture 汇总「损坏运行态 + 恢复标记写入失败」用例的现场。
+type markerFailureFixture struct {
+	ctx           context.Context
+	pod           PodRootfs
+	manager       *Manager
+	req           apiv1alpha1.ResolveRootfsRequest
+	runtimeRoot   string
+	leasePath     string
+	originalLease []byte
+}
+
+// newMarkerFailureFixture 构造损坏运行态，并在预置一个可恢复的健康租约后触发一次
+// 恢复标记写入失败的协调，返回阻断生效后的现场。
+func newMarkerFailureFixture(
+	t *testing.T,
+	failingMarker func(string, recoveryIncompleteMarker) error,
+) markerFailureFixture {
+	t.Helper()
+	ctx := context.Background()
+	tmp := t.TempDir()
+	pod := testPodRootfs(tmp)
+	manager := NewManager(ManagerOptions{NodeName: "gpu-node-1"})
+	if err := manager.RegisterPod(ctx, pod); err != nil {
+		t.Fatalf("RegisterPod: %v", err)
+	}
+	req := resolveRequest(pod, "active-container")
+	req.Snapshotter = "overlayfs"
+	req.RootfsChainID = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	resp, err := manager.ResolveRootfs(ctx, req)
+	if err != nil {
+		t.Fatalf("ResolveRootfs: %v", err)
+	}
+	rootPath := filepath.Join(tmp, "containers", "dev")
+	runtimeRoot := filepath.Join(t.TempDir(), "runtime")
+	if err := rootfsstate.Save(runtimeRoot, "active-container", rootfsstate.State{
+		FormatVersion: rootfsstate.FormatFlatV1,
+		ContainerID:   "active-container",
+		LeaseID:       resp.LeaseID,
+		Phase:         rootfsstate.PhaseCreated,
+		Snapshotter:   "overlayfs", RootfsChainID: req.RootfsChainID,
+		MetaDir: filepath.Join(rootPath, "meta"), MergedDir: filepath.Join(runtimeRoot, "active-container", "merged"),
+	}); err != nil {
+		t.Fatalf("Save runtime state: %v", err)
+	}
+	leasePath := filepath.Join(rootPath, "meta", "lease.json")
+	originalLease, err := os.ReadFile(leasePath)
+	if err != nil {
+		t.Fatalf("read lease.json: %v", err)
+	}
+	seedHealthyRecoveryLease(t, runtimeRoot)
+	if err := os.WriteFile(rootfsstate.Path(runtimeRoot, "active-container"), []byte("{"), testFileMode); err != nil {
+		t.Fatalf("corrupt runtime state: %v", err)
+	}
+	abandonLease(t, manager.leases, resp.LeaseID)
+	manager.writeMarker = failingMarker
+	if err := manager.Reconcile(ctx, runtimeRoot, &fakeRecoveryCleaner{}); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	return markerFailureFixture{
+		ctx: ctx, pod: pod, manager: manager, req: req,
+		runtimeRoot: runtimeRoot, leasePath: leasePath, originalLease: originalLease,
+	}
+}
+
+// seedHealthyRecoveryLease 预置一个 PhaseDeleting 的健康租约，用于验证阻断期间
+// 恢复与清理仍可完成。
+func seedHealthyRecoveryLease(t *testing.T, runtimeRoot string) {
+	t.Helper()
+	healthyRootPath := filepath.Join(t.TempDir(), "healthy")
+	healthyManager := NewLeaseManager("gpu-node-1", nil)
+	healthy := acquireRecoveryLease(t, healthyManager, healthyRootPath, "healthy-container")
+	writeRecoveryState(t, recoveryStateInput{
+		runtimeRoot: runtimeRoot, containerID: "healthy-container", lease: healthy, rootPath: healthyRootPath,
+		phase: rootfsstate.PhaseDeleting,
+	})
+	abandonLease(t, healthyManager, healthy.LeaseID)
+}
+
+// assertMarkerNotPersistedAndHealthyRecovered 校验磁盘写满时标记不落盘，且健康
+// 租约仍被正常恢复清理。
+func assertMarkerNotPersistedAndHealthyRecovered(t *testing.T, runtimeRoot string) {
+	t.Helper()
+	markerPath := filepath.Join(runtimeRoot, recoveryIncompleteMarkerName)
+	if _, err := os.Stat(markerPath); !os.IsNotExist(err) {
+		t.Fatalf("marker must not exist when disk is full, stat err=%v", err)
+	}
+	if _, err := os.Stat(rootfsstate.Path(runtimeRoot, "healthy-container")); !os.IsNotExist(err) {
+		t.Fatalf("healthy state should be recovered and cleaned, stat err=%v", err)
+	}
+}
+
+// assertMarkerFailureKeepsWriterBlocked 校验坏文件与标记均不存在时准入仍保持阻断：
+// 同一 Manager 依赖内存重试证据，重启后的 Manager 依赖 lease.json 持久证据。
+func assertMarkerFailureKeepsWriterBlocked(
+	t *testing.T,
+	fixture markerFailureFixture,
+	failingMarker func(string, recoveryIncompleteMarker) error,
+	restart bool,
+) {
+	t.Helper()
+	second := fixture.req
+	second.ContainerID = "second-container"
+	manager := fixture.manager
+	if restart {
+		manager = NewManager(ManagerOptions{NodeName: "gpu-node-1"})
+		if err := manager.RegisterPod(fixture.ctx, fixture.pod); err != nil {
+			t.Fatalf("RegisterPod on restarted manager: %v", err)
+		}
+		manager.writeMarker = failingMarker
+	}
+	if err := manager.Reconcile(fixture.ctx, fixture.runtimeRoot, &fakeRecoveryCleaner{}); err != nil {
+		t.Fatalf("Reconcile after removing corrupt state: %v", err)
+	}
+	_, err := manager.ResolveRootfs(fixture.ctx, second)
+	if restart {
+		if err == nil || !strings.Contains(err.Error(), "persistent_upper_in_use") {
+			t.Fatalf("expected restarted manager to reject the second container via lease metadata, got %v", err)
+		}
+		return
+	}
+	if err == nil || !strings.Contains(err.Error(), "recovery_incomplete") {
+		t.Fatalf("expected same manager to stay blocked after marker write failure, got %v", err)
+	}
+}
+
+// assertLeaseUnchanged 校验被拒绝的写入没有覆盖已有 lease.json 的所有权证据。
+func assertLeaseUnchanged(t *testing.T, leasePath string, original []byte) {
+	t.Helper()
+	after, err := os.ReadFile(leasePath)
+	if err != nil {
+		t.Fatalf("read lease.json after rejected write: %v", err)
+	}
+	if !bytes.Equal(after, original) {
+		t.Fatalf("lease.json was overwritten while ownership was unconfirmed:\nbefore=%s\nafter=%s", original, after)
 	}
 }
 

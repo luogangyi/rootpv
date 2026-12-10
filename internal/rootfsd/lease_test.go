@@ -303,3 +303,104 @@ func readLeaseMetadata(t *testing.T, root string) LeaseMetadata {
 	}
 	return metadata
 }
+
+// TestAcquireReclaimsOrphanLeaseExitedBeforeRuntimeState 验证孤立租约回收：
+// 同一守护进程内，wrapper 取得租约后、首次落盘运行态前退出，租约仍留在 held 并
+// 持有 flock。后续对同一写层的创建必须能回收该孤立租约并成功，而不是因为自己的
+// 旧 fd 而永久返回 persistent_upper_in_use。
+func TestAcquireReclaimsOrphanLeaseExitedBeforeRuntimeState(t *testing.T) {
+	root := newRootfsTarget(t)
+	runtimeRoot := filepath.Join(t.TempDir(), "runtime")
+	manager := NewLeaseManager("node-1", nil)
+	manager.setRuntimeRoot(runtimeRoot)
+	req := testLeaseAcquireRequest(root, "container-1")
+
+	first, err := manager.Acquire(context.Background(), req)
+	if err != nil {
+		t.Fatalf("first Acquire: %v", err)
+	}
+	// 模拟 wrapper 在保存运行态前退出：daemon 仍持有旧 fd，且没有 runtime 目录。
+	second, err := manager.Acquire(context.Background(), req)
+	if err != nil {
+		t.Fatalf("second Acquire should reclaim the orphan lease, got %v", err)
+	}
+	if second.LeaseID == "" || second.LeaseID == first.LeaseID {
+		t.Fatalf("unexpected lease IDs first=%q second=%q", first.LeaseID, second.LeaseID)
+	}
+	manager.mu.Lock()
+	_, firstHeld := manager.held[first.LeaseID]
+	_, secondHeld := manager.held[second.LeaseID]
+	manager.mu.Unlock()
+	if firstHeld || !secondHeld {
+		t.Fatalf("orphan lease not reclaimed: firstHeld=%v secondHeld=%v", firstHeld, secondHeld)
+	}
+	if metadata := readLeaseMetadata(t, root); metadata.LeaseID != second.LeaseID || metadata.Phase != LeasePhaseAcquired {
+		t.Fatalf("lease.json was not rewritten for the new lease: %+v", metadata)
+	}
+}
+
+// TestAcquireReclaimsOrphanLeaseAfterRestartBeforeRuntimeState 覆盖跨重启的同一
+// 孤立窗口：进程重启后旧 flock 已随 fd 关闭而释放，但 lease.json 仍停在 acquired。
+// 没有 runtime 目录时该租约应被识别为孤立并允许重新获取。
+func TestAcquireReclaimsOrphanLeaseAfterRestartBeforeRuntimeState(t *testing.T) {
+	root := newRootfsTarget(t)
+	runtimeRoot := filepath.Join(t.TempDir(), "runtime")
+	req := testLeaseAcquireRequest(root, "container-1")
+
+	old := NewLeaseManager("node-1", nil)
+	old.setRuntimeRoot(runtimeRoot)
+	lease, err := old.Acquire(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Acquire: %v", err)
+	}
+	// 模拟进程重启：旧 fd 关闭释放 flock，但磁盘上的 lease.json 仍是 acquired。
+	abandonLease(t, old, lease.LeaseID)
+
+	restarted := NewLeaseManager("node-1", nil)
+	restarted.setRuntimeRoot(runtimeRoot)
+	if _, err := restarted.Acquire(context.Background(), req); err != nil {
+		t.Fatalf("restarted Acquire should reclaim the orphan lease, got %v", err)
+	}
+}
+
+// TestAcquireKeepsProtectionWhenRuntimeStateWasPersisted 验证回收边界的另一侧：
+// 只要容器运行态目录存在（运行态曾落盘，即使 state.json 之后损坏或被删除），
+// 就必须保持 fail-closed，不能以“state 缺失”为由覆盖原写层。
+func TestAcquireKeepsProtectionWhenRuntimeStateWasPersisted(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		name := "same-manager"
+		if restart {
+			name = "restarted-manager"
+		}
+		t.Run(name, func(t *testing.T) {
+			root := newRootfsTarget(t)
+			runtimeRoot := filepath.Join(t.TempDir(), "runtime")
+			req := testLeaseAcquireRequest(root, "container-1")
+
+			manager := NewLeaseManager("node-1", nil)
+			manager.setRuntimeRoot(runtimeRoot)
+			lease, err := manager.Acquire(context.Background(), req)
+			if err != nil {
+				t.Fatalf("Acquire: %v", err)
+			}
+			// 运行态目录由首次 saveState 创建：它存在即说明运行态曾经落盘。
+			if err := os.MkdirAll(filepath.Join(runtimeRoot, "container-1"), testDirMode); err != nil {
+				t.Fatal(err)
+			}
+			original := readLeaseMetadata(t, root)
+
+			if restart {
+				abandonLease(t, manager, lease.LeaseID)
+				manager = NewLeaseManager("node-1", nil)
+				manager.setRuntimeRoot(runtimeRoot)
+			}
+			if _, err := manager.Acquire(context.Background(), req); err == nil ||
+				!strings.Contains(err.Error(), "persistent_upper_in_use") {
+				t.Fatalf("expected persisted runtime state to keep the write layer protected, got %v", err)
+			}
+			if after := readLeaseMetadata(t, root); after.LeaseID != original.LeaseID || after.Phase != original.Phase {
+				t.Fatalf("lease.json was overwritten while runtime state was persisted: before=%+v after=%+v", original, after)
+			}
+		})
+	}
+}

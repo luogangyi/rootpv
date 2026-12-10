@@ -65,6 +65,8 @@ type Manager struct {
 	prepareLocksMu sync.Mutex
 	prepareLocks   map[string]*rootfsPathLock
 	leases         *LeaseManager
+	// writeMarker 透传给恢复协调器，用于测试标记落盘故障（如 ENOSPC）下的 fail-closed 行为。
+	writeMarker func(string, recoveryIncompleteMarker) error
 }
 
 // rootfsPathLock 为同一持久化写层串行化准备和清理操作。users 记录已取得
@@ -113,11 +115,14 @@ func NewManager(opts ManagerOptions) *Manager {
 
 // Reconcile 在 rootfsd 重启后根据 runtime state 与租约元数据恢复或清理未完成事务。
 func (m *Manager) Reconcile(ctx context.Context, runtimeRoot string, cleaner RecoveryCleaner) error {
+	// 让租约管理器获知运行态根目录，以便回收“取租约后、运行态落盘前退出”的孤立租约。
+	m.leases.setRuntimeRoot(runtimeRoot)
 	return (Reconciler{
 		RuntimeRoot: runtimeRoot,
 		Leases:      m.leases,
 		Processes:   ProcProcessChecker{},
 		Cleaner:     cleaner,
+		writeMarker: m.writeMarker,
 	}).Reconcile(ctx)
 }
 

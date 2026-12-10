@@ -473,6 +473,16 @@ func containsError(err error, text string) bool {
 	return err != nil && strings.Contains(err.Error(), text)
 }
 
+// assertAdmissionRejected 断言新租约因指定原因被拒绝，避免重复展开 Acquire 模板。
+func assertAdmissionRejected(t *testing.T, leases *LeaseManager, rootPath, containerID, reason string) {
+	t.Helper()
+	if _, err := leases.Acquire(
+		context.Background(), recoveryAcquireRequest(rootPath, containerID),
+	); !containsError(err, reason) {
+		t.Fatalf("expected admission blocked by %q, got %v", reason, err)
+	}
+}
+
 func TestKataRecoveryRetainsLeaseWhileEitherShimOwnerLives(t *testing.T) {
 	state := rootfsstate.State{FormatVersion: rootfsstate.FormatShimV1, Phase: rootfsstate.PhaseDeleting, Wrapper: rootfsstate.ProcessIdentity{PID: 1, StartTime: 11}, Shim: rootfsstate.ProcessIdentity{PID: 2, StartTime: 22}}
 	for _, owner := range []rootfsstate.ProcessIdentity{state.Wrapper, state.Shim} {
@@ -593,4 +603,146 @@ func TestRunscRecoveryMissingNamespaceFailsClosed(t *testing.T) {
 	if _, err := os.Stat(f.log); !os.IsNotExist(err) {
 		t.Fatalf("delegate was invoked: %v", err)
 	}
+}
+
+// TestScanRuntimeStatesSkipsCorruptState 验证单个损坏的 state.json 不会中断
+// 整个节点的扫描：坏文件被跳过，其余有效状态仍被返回，从而避免 rootfsd
+// 在启动阶段因 Reconcile 硬失败而进入 CrashLoop。
+func TestScanRuntimeStatesSkipsCorruptState(t *testing.T) {
+	runtimeRoot := filepath.Join(t.TempDir(), "runtime")
+	valid := rootfsstate.State{
+		FormatVersion: rootfsstate.FormatFlatV1, ContainerID: "valid", LeaseID: "lease", Phase: rootfsstate.PhaseCreated,
+		Snapshotter: "overlayfs", RootfsChainID: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		MetaDir: "/tmp/meta", MergedDir: filepath.Join(runtimeRoot, "valid", "merged"),
+	}
+	if err := rootfsstate.Save(runtimeRoot, valid.ContainerID, valid); err != nil {
+		t.Fatalf("Save valid state: %v", err)
+	}
+	corruptDir := filepath.Join(runtimeRoot, "corrupt")
+	if err := os.MkdirAll(corruptDir, testDirMode); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(corruptDir, "state.json"), []byte("{"), testFileMode); err != nil {
+		t.Fatal(err)
+	}
+
+	states, corrupt, err := scanRuntimeStates(runtimeRoot)
+	if err != nil {
+		t.Fatalf("scanRuntimeStates returned error for corrupt state: %v", err)
+	}
+	if len(states) != 1 || states[0].ContainerID != "valid" {
+		t.Fatalf("states = %+v, want only valid", states)
+	}
+	if len(corrupt) != 1 || corrupt[0] != filepath.Join(runtimeRoot, "corrupt") {
+		t.Fatalf("corrupt = %v, want corrupt runtime state path", corrupt)
+	}
+}
+
+// TestScanRuntimeStatesSkipsIncompatibleVersion 验证版本/字段不合法（JSON 合法但
+// Validate 失败）的 state.json 同样被跳过，覆盖与解码失败不同的 validate 分支。
+func TestScanRuntimeStatesSkipsIncompatibleVersion(t *testing.T) {
+	runtimeRoot := filepath.Join(t.TempDir(), "runtime")
+	valid := rootfsstate.State{
+		FormatVersion: rootfsstate.FormatFlatV1, ContainerID: "valid", LeaseID: "lease", Phase: rootfsstate.PhaseCreated,
+		Snapshotter: "overlayfs", RootfsChainID: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		MetaDir: "/tmp/meta", MergedDir: filepath.Join(runtimeRoot, "valid", "merged"),
+	}
+	if err := rootfsstate.Save(runtimeRoot, valid.ContainerID, valid); err != nil {
+		t.Fatalf("Save valid state: %v", err)
+	}
+	incompatibleDir := filepath.Join(runtimeRoot, "incompatible")
+	if err := os.MkdirAll(incompatibleDir, testDirMode); err != nil {
+		t.Fatal(err)
+	}
+	// 合法 JSON，但 format_version 不受支持，命中 Validate 分支。
+	payload := []byte(`{"format_version":"unsupported-runtime-v9","container_id":"incompatible"}`)
+	if err := os.WriteFile(filepath.Join(incompatibleDir, "state.json"), payload, testFileMode); err != nil {
+		t.Fatal(err)
+	}
+
+	states, corrupt, err := scanRuntimeStates(runtimeRoot)
+	if err != nil {
+		t.Fatalf("scanRuntimeStates returned error for incompatible state: %v", err)
+	}
+	if len(states) != 1 || states[0].ContainerID != "valid" {
+		t.Fatalf("states = %+v, want only valid", states)
+	}
+	if len(corrupt) != 1 || corrupt[0] != filepath.Join(runtimeRoot, "incompatible") {
+		t.Fatalf("corrupt = %v, want incompatible runtime state path", corrupt)
+	}
+}
+
+// TestScanRuntimeStatesReturnsReadError 验证底层 I/O 错误不会被当作损坏状态
+// 静默跳过，避免掩盖运行时目录的权限或磁盘异常。
+func TestScanRuntimeStatesReturnsReadError(t *testing.T) {
+	runtimeRoot := filepath.Join(t.TempDir(), "runtime")
+	if err := os.MkdirAll(filepath.Join(runtimeRoot, "broken", "state.json"), testDirMode); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, err := scanRuntimeStates(runtimeRoot); err == nil {
+		t.Fatal("scanRuntimeStates swallowed runtime state read error")
+	}
+}
+
+// TestReconcileBlocksAdmissionUntilMarkerRemoved 验证准入阻断：恢复阶段遇到无法
+// 判定所属写层的损坏状态时，必须拒绝新租约，即使坏文件事后被删除也不能放开，
+// 直到人工删除 .recovery-incomplete 标记确认写层无人使用。
+func TestReconcileBlocksAdmissionUntilMarkerRemoved(t *testing.T) {
+	runtimeRoot := filepath.Join(t.TempDir(), "runtime")
+	rootPath := filepath.Join(t.TempDir(), "persistent")
+	old := NewLeaseManager("node-1", nil)
+	lease := acquireRecoveryLease(t, old, rootPath, "container-id")
+	writeRecoveryState(t, recoveryStateInput{runtimeRoot: runtimeRoot, lease: lease, rootPath: rootPath, phase: rootfsstate.PhaseCreated})
+	abandonLease(t, old, lease.LeaseID)
+
+	leasePath := filepath.Join(rootPath, "meta", "lease.json")
+	originalLease, err := os.ReadFile(leasePath)
+	if err != nil {
+		t.Fatalf("read lease.json: %v", err)
+	}
+	statePath := rootfsstate.Path(runtimeRoot, "container-id")
+	if err := os.WriteFile(statePath, []byte("{"), testFileMode); err != nil {
+		t.Fatalf("corrupt state: %v", err)
+	}
+
+	markerPath := filepath.Join(runtimeRoot, recoveryIncompleteMarkerName)
+	reconciler := Reconciler{RuntimeRoot: runtimeRoot, Leases: NewLeaseManager("node-1", nil), Processes: fakeProcessChecker{}, Cleaner: &fakeRecoveryCleaner{}}
+	if err := reconciler.Reconcile(context.Background()); err != nil {
+		t.Fatalf("Reconcile with corrupt state: %v", err)
+	}
+	if _, err := os.Stat(markerPath); err != nil {
+		t.Fatalf("recovery-incomplete marker not written: %v", err)
+	}
+	// 真实守护进程只有一个租约管理器，准入阻断对同一实例的所有新写者生效。
+	competitor := reconciler.Leases
+	assertAdmissionRejected(t, competitor, rootPath, "other-container", "recovery_incomplete")
+	if after, err := os.ReadFile(leasePath); err != nil || string(after) != string(originalLease) {
+		t.Fatalf("lease.json overwritten under blocked admission: %v %s", err, after)
+	}
+
+	// 坏文件被删除但标记仍在：仍要阻断，避免以“文件消失”绕过所有权确认。
+	if err := os.Remove(statePath); err != nil {
+		t.Fatalf("remove corrupt state: %v", err)
+	}
+	if err := reconciler.Reconcile(context.Background()); err != nil {
+		t.Fatalf("Reconcile after removing corrupt state: %v", err)
+	}
+	assertAdmissionRejected(t, competitor, rootPath, "other-container", "recovery_incomplete")
+
+	// 人工确认写层无人使用后移除标记，准入恢复。用全新 rootPath 验证闸门已放开；
+	// 原 rootPath 仍保留未释放的 lease.json，由持久证据继续拒绝覆盖。
+	if err := os.Remove(markerPath); err != nil {
+		t.Fatalf("remove marker: %v", err)
+	}
+	if err := reconciler.Reconcile(context.Background()); err != nil {
+		t.Fatalf("Reconcile after removing marker: %v", err)
+	}
+	freshRootPath := filepath.Join(t.TempDir(), "persistent-fresh")
+	if _, err := competitor.Acquire(
+		context.Background(), recoveryAcquireRequest(freshRootPath, "fresh-container"),
+	); err != nil {
+		t.Fatalf("expected admission to resume after marker removal, got %v", err)
+	}
+	assertAdmissionRejected(t, competitor, rootPath, "other-container", "persistent_upper_in_use")
 }

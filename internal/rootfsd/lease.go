@@ -109,11 +109,25 @@ type LeaseManager struct {
 	nodeName string
 	now      func() time.Time
 
+	// runtimeRoot 由 Reconcile 注入，用于定位 runtime state 以判定 lease.json 是否
+	// 属于“取租约后、运行态落盘前退出”留下的孤立租约。它单独用读写锁保护，避免
+	// 与 m.mu 形成锁顺序依赖。
+	runtimeRootMu sync.RWMutex
+	runtimeRoot   string
+
 	mu              sync.Mutex
 	held            map[string]*heldLease
 	released        map[string]uint64
 	releasedOrder   []releasedLeaseRecord
 	releaseSequence uint64
+	// admissionBlocked 在无法确认某个持久写层的所有权时阻断所有新租约。
+	// 恢复阶段仍可重取已有租约（Recover），只有新增写者会被拒绝。
+	admissionBlocked bool
+	admissionReason  string
+	// unpersistedEvidence 保存尚未成功落盘的阻断证据。标记因磁盘故障写入失败时，
+	// 内存闸门不能作为唯一保障：后续协调必须据此重试持久化，不能因为坏文件与
+	// 标记都不存在就自动放开准入。
+	unpersistedEvidence *recoveryIncompleteMarker
 }
 
 // NewLeaseManager 管理进程内持有的 flock 及其磁盘元数据；flock 是同一持久写层的单写者约束。
@@ -129,9 +143,86 @@ func NewLeaseManager(nodeName string, now func() time.Time) *LeaseManager {
 	}
 }
 
+// setRuntimeRoot 记录 runtime state 的根目录，供孤立租约回收时定位运行态证据。
+// 生产路径由 Reconcile 在开始服务前注入；未注入时回收保持 fail-closed。
+func (m *LeaseManager) setRuntimeRoot(root string) {
+	m.runtimeRootMu.Lock()
+	defer m.runtimeRootMu.Unlock()
+	m.runtimeRoot = root
+}
+
+func (m *LeaseManager) runtimeRootPath() string {
+	m.runtimeRootMu.RLock()
+	defer m.runtimeRootMu.RUnlock()
+	return m.runtimeRoot
+}
+
+// BlockAdmission 在持久写层所有权确认前拒绝所有新租约。reason 会被写入
+// 返回给调用方的错误，便于定位需要人工处理的损坏状态。
+func (m *LeaseManager) BlockAdmission(reason string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.admissionBlocked = true
+	m.admissionReason = reason
+}
+
+// AllowAdmission 在人工确认写层不再被使用后恢复新租约。
+func (m *LeaseManager) AllowAdmission() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.admissionBlocked = false
+	m.admissionReason = ""
+}
+
+// blockAdmissionWithUnpersistedEvidence 阻断新租约，并保留尚未成功落盘的
+// 阻断证据，供后续协调重试持久化。
+func (m *LeaseManager) blockAdmissionWithUnpersistedEvidence(marker recoveryIncompleteMarker, reason string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.admissionBlocked = true
+	m.admissionReason = reason
+	pending := marker
+	m.unpersistedEvidence = &pending
+}
+
+// unpersistedAdmissionEvidence 返回仍未成功落盘的阻断证据。
+func (m *LeaseManager) unpersistedAdmissionEvidence() (recoveryIncompleteMarker, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.unpersistedEvidence == nil {
+		return recoveryIncompleteMarker{}, false
+	}
+	return *m.unpersistedEvidence, true
+}
+
+// markAdmissionEvidencePersisted 在标记成功落盘后清除待落盘证据；准入仍保持
+// 阻断，直到人工删除标记确认写层无人使用。
+func (m *LeaseManager) markAdmissionEvidencePersisted() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.unpersistedEvidence = nil
+}
+
+func (m *LeaseManager) admissionErr() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.admissionBlocked {
+		return nil
+	}
+	reason := m.admissionReason
+	if reason == "" {
+		reason = "unknown"
+	}
+	return fmt.Errorf("recovery_incomplete: %s", reason)
+}
+
 // Acquire 创建并持有 upperdir 的非阻塞独占 flock，同时原子写入可恢复的 lease 元数据。
+// 恢复期存在无法确认所有权的损坏状态时，此处会在触碰写层前直接拒绝新租约。
 func (m *LeaseManager) Acquire(ctx context.Context, req LeaseAcquireRequest) (lease Lease, returnErr error) {
 	if err := ctx.Err(); err != nil {
+		return Lease{}, err
+	}
+	if err := m.admissionErr(); err != nil {
 		return Lease{}, err
 	}
 	if req.RootPath == "" || req.ContainerID == "" {
@@ -156,11 +247,8 @@ func (m *LeaseManager) Acquire(ctx context.Context, req LeaseAcquireRequest) (le
 			returnErr = errors.Join(returnErr, fmt.Errorf("close lease lock: %w", err))
 		}
 	}()
-	if err := unix.Flock(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		if errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN) {
-			return Lease{}, fmt.Errorf("persistent_upper_in_use: %w", err)
-		}
-		return Lease{}, fmt.Errorf("acquire rootfs flock: %w", err)
+	if err := m.lockRootfs(file, req.RootPath); err != nil {
+		return Lease{}, err
 	}
 	locked := true
 	defer func() {
@@ -171,6 +259,12 @@ func (m *LeaseManager) Acquire(ctx context.Context, req LeaseAcquireRequest) (le
 		}
 	}()
 	// base.json 将持久写层绑定到确定的镜像 chain ID，阻止跨镜像错误复用。
+	// 在触碰 base/work 之前先确认磁盘上没有未释放的活动租约：这是重启后仍可
+	// 依赖的持久证据，避免恢复标记落盘失败时新租约覆盖原写层。唯一的例外是
+	// “取租约后、运行态落盘前退出”留下的孤立租约，见 ensureNoConflictingLease。
+	if err := m.ensureNoConflictingLease(req.RootPath); err != nil {
+		return Lease{}, err
+	}
 	if err := ensureBaseMetadata(req.RootPath, req.Snapshotter, req.RootfsChainID, req.BaseImagePolicy); err != nil {
 		return Lease{}, err
 	}
@@ -195,13 +289,32 @@ func (m *LeaseManager) Acquire(ctx context.Context, req LeaseAcquireRequest) (le
 		AcquiredAt:    now,
 		UpdatedAt:     now,
 	}
-	if err := writeJSONAtomic(filepath.Join(req.RootPath, "meta", "lease.json"), metadata); err != nil {
-		return Lease{}, fmt.Errorf("write lease metadata: %w", err)
-	}
+	// 周期 Reconcile 与 create 并发运行，可能在入口检查之后才置位准入阻断。
+	// 在真正写入新的 lease.json 前持锁再校验一次，避免阻断生效后仍落下新租约。
+	//
+	// 取舍说明：这里在持有全局 m.mu 期间完成 writeJSONAtomic（磁盘写入与 fsync）。
+	// 这是有意为之——把“复检 admissionBlocked”和“落盘 lease.json、登记 held”
+	// 放在同一临界区，才能关闭二者之间的 TOCTOU 窗口（否则阻断可能在复检通过、
+	// 落盘之前插入，让已被阻断的写层仍被覆盖）。代价是写盘期间串行化、牺牲部分
+	// 吞吐；该路径只在容器创建时触发，频率低，故以吞吐换 TOCTOU 安全。
 	m.mu.Lock()
-	m.held[leaseID] = &heldLease{file: file, rootPath: req.RootPath, metadata: metadata}
-	m.forgetReleasedLocked(leaseID)
+	if m.admissionBlocked {
+		reason := m.admissionReason
+		if reason == "" {
+			reason = "unknown"
+		}
+		m.mu.Unlock()
+		return Lease{}, fmt.Errorf("recovery_incomplete: %s", reason)
+	}
+	writeErr := writeJSONAtomic(filepath.Join(req.RootPath, "meta", "lease.json"), metadata)
+	if writeErr == nil {
+		m.held[leaseID] = &heldLease{file: file, rootPath: req.RootPath, metadata: metadata}
+		m.forgetReleasedLocked(leaseID)
+	}
 	m.mu.Unlock()
+	if writeErr != nil {
+		return Lease{}, fmt.Errorf("write lease metadata: %w", writeErr)
+	}
 	locked = false
 	file = nil
 	return Lease{LeaseID: leaseID, RootPath: req.RootPath}, nil
@@ -309,14 +422,25 @@ func (l *recoveryLock) release() error {
 	return releaseErr
 }
 
-func loadRecoveryMetadata(state rootfsstate.State) (LeaseMetadata, error) {
-	data, err := os.ReadFile(filepath.Join(state.MetaDir, "lease.json"))
+// readLeaseMetadataFile 读取并反序列化指定路径的 lease.json，供恢复与冲突检查共用，
+// 避免多处重复实现读取与解码逻辑而逐渐分叉。仅负责读取与解码，语义判断由调用方完成。
+func readLeaseMetadataFile(path string) (LeaseMetadata, error) {
+	data, err := os.ReadFile(path)
 	if err != nil {
-		return LeaseMetadata{}, fmt.Errorf("read recovered lease metadata: %w", err)
+		return LeaseMetadata{}, err
 	}
 	var metadata LeaseMetadata
 	if err := json.Unmarshal(data, &metadata); err != nil {
-		return LeaseMetadata{}, fmt.Errorf("decode recovered lease metadata: %w", err)
+		// 保留“解码失败”语义，便于调用方在读取成功但内容损坏时区分诊断。
+		return LeaseMetadata{}, fmt.Errorf("decode lease metadata: %w", err)
+	}
+	return metadata, nil
+}
+
+func loadRecoveryMetadata(state rootfsstate.State) (LeaseMetadata, error) {
+	metadata, err := readLeaseMetadataFile(filepath.Join(state.MetaDir, "lease.json"))
+	if err != nil {
+		return LeaseMetadata{}, fmt.Errorf("read recovered lease metadata: %w", err)
 	}
 	if metadata.FormatVersion != LeaseMetadataFormatV1 || metadata.LeaseID != state.LeaseID || metadata.ContainerID != state.ContainerID {
 		return LeaseMetadata{}, fmt.Errorf("recovered lease metadata mismatch")
@@ -546,6 +670,136 @@ func randomID() (string, error) {
 		return "", err
 	}
 	return fmt.Sprintf("%x", data[:]), nil
+}
+
+// lockRootfs 为持久写层获取独占 flock。若锁已被本进程持有的旧 fd 占用，先尝试
+// 回收“取租约后、运行态落盘前退出”留下的孤立租约，再重试一次；否则如实返回
+// persistent_upper_in_use，保持原有单写者语义。
+func (m *LeaseManager) lockRootfs(file *os.File, rootPath string) error {
+	err := unix.Flock(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, unix.EWOULDBLOCK) && !errors.Is(err, unix.EAGAIN) {
+		return fmt.Errorf("acquire rootfs flock: %w", err)
+	}
+	reclaimed, reclaimErr := m.reclaimOrphanHeld(rootPath)
+	if reclaimErr != nil {
+		return errors.Join(fmt.Errorf("persistent_upper_in_use: %w", err), reclaimErr)
+	}
+	if !reclaimed {
+		return fmt.Errorf("persistent_upper_in_use: %w", err)
+	}
+	if err := unix.Flock(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		if errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN) {
+			return fmt.Errorf("persistent_upper_in_use: %w", err)
+		}
+		return fmt.Errorf("acquire rootfs flock: %w", err)
+	}
+	return nil
+}
+
+// reclaimOrphanHeld 回收本进程内残留的孤立租约：wrapper 在取得租约后、首次
+// 落盘运行态前退出时，租约仍留在 m.held 并持有 flock，但磁盘上没有 state.json。
+// 此时后续创建会被自己的旧 fd 永久阻塞，必须在这里释放。
+//
+// 前提与约束：孤立判定只看“运行态目录不存在”，不额外校验 wrapper 存活。acquired
+// 阶段尚未 BeginCreate，lease.json 与内存租约都没有记录 wrapper 的 PID/starttime，
+// 因此这里无法像 Recover 那样用 ProcessChecker 校验进程身份。该窗口（acquired 且
+// 尚未首次 saveState）内若同一 rootPath 被并发重复 create，理论上可能误回收仍存活
+// 的 wrapper 租约。正常运行中一个 PVC/rootPath 同时只有一个创建者，由上层调度保证
+// 不会并发重复 create，故该窗口不与之重叠；回收本身在 m.mu 下串行，与 Acquire 对
+// m.held 的增删互斥。该约束已固化在 docs/user-guide/deployment.md；若将来放开同一
+// rootPath 的并发创建，必须先为 acquired 阶段持久化 wrapper 身份并在此校验存活。
+// 相关回归用例见 lease_test.go 的同 daemon / 跨重启孤立与“运行态曾落盘仍受保护”三组。
+func (m *LeaseManager) reclaimOrphanHeld(rootPath string) (bool, error) {
+	// 取舍说明：整个回收（含 writeJSONAtomic 与 releaseLeaseFile 关 fd）都在 m.mu
+	// 下串行执行，是有意为之——回收需要读改写 m.held 并落盘 lease.json，必须与
+	// Acquire 的登记/复检互斥，否则并发 create 可能观察到中间态而覆盖写层，形成
+	// TOCTOU。代价是锁内发生磁盘 IO、牺牲部分吞吐；回收仅在 create 遇到疑似孤立
+	// 租约时触发，频率低，故以吞吐换 TOCTOU 安全。
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for leaseID, lease := range m.held {
+		if lease.rootPath != rootPath || lease.metadata.Phase != LeasePhaseAcquired {
+			continue
+		}
+		orphan, err := m.leaseUnreferenced(lease.metadata.ContainerID, leaseID)
+		if err != nil {
+			return false, fmt.Errorf("inspect orphan lease %q: %w", leaseID, err)
+		}
+		if !orphan {
+			continue
+		}
+		before := lease.metadata
+		lease.metadata.Phase = LeasePhaseReleased
+		lease.metadata.UpdatedAt = m.now().UTC()
+		if err := writeJSONAtomic(filepath.Join(lease.rootPath, "meta", "lease.json"), lease.metadata); err != nil {
+			lease.metadata = before
+			return false, fmt.Errorf("release orphan lease %q: %w", leaseID, err)
+		}
+		releaseErr := releaseLeaseFile(lease.file)
+		delete(m.held, leaseID)
+		m.rememberReleasedLocked(leaseID)
+		if releaseErr != nil {
+			return false, releaseErr
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
+// leaseUnreferenced 判断给定租约是否确实没有被任何 runtime state 引用。
+// 只有“容器运行态目录都不存在”才视为孤立：该目录由首次 saveState 创建，
+// 目录存在说明运行态曾经落盘（可能随后损坏或被删除），此时必须 fail-closed，
+// 交由恢复流程或人工确认，不能仅凭 state.json 缺失就覆盖写层。
+func (m *LeaseManager) leaseUnreferenced(containerID, leaseID string) (bool, error) {
+	runtimeRoot := m.runtimeRootPath()
+	if runtimeRoot == "" || containerID == "" || leaseID == "" {
+		// 无法确认运行态位置时保持 fail-closed。
+		return false, nil
+	}
+	containerDir := filepath.Join(runtimeRoot, containerID)
+	if _, err := os.Stat(containerDir); err == nil {
+		return false, nil
+	} else if !os.IsNotExist(err) {
+		return false, fmt.Errorf("inspect runtime state dir %s: %w", containerDir, err)
+	}
+	return true, nil
+}
+
+// ensureNoConflictingLease 拒绝覆盖磁盘上尚未释放的活动租约。租约释放会先持久化
+// released 状态再解锁，因此 lease.json 是重启后仍可靠的持久证据；它不依赖可能
+// 因磁盘故障而未落盘的恢复标记。
+//
+// 唯一允许覆盖的情况是“取租约后、运行态落盘前退出”留下的孤立租约：进程重启后
+// 旧的 flock 已随 fd 关闭而释放，但 lease.json 仍停在 acquired 且没有任何运行态
+// 目录引用它。若不回收，该持久写层将永远无法再次创建。此处用运行态目录的存在性
+// 精确区分该窗口与“运行态曾落盘后损坏/被删”的场景，后者仍保持 fail-closed。
+func (m *LeaseManager) ensureNoConflictingLease(rootPath string) error {
+	metadata, err := readLeaseMetadataFile(filepath.Join(rootPath, "meta", "lease.json"))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("persistent_upper_in_use: read existing lease metadata: %w", err)
+	}
+	if metadata.Phase == LeasePhaseReleased {
+		return nil
+	}
+	if metadata.Phase == LeasePhaseAcquired {
+		orphan, err := m.leaseUnreferenced(metadata.ContainerID, metadata.LeaseID)
+		if err != nil {
+			return fmt.Errorf("persistent_upper_in_use: %w", err)
+		}
+		if orphan {
+			return nil
+		}
+	}
+	return fmt.Errorf(
+		"persistent_upper_in_use: previous lease %q for container %q is not released (phase %q)",
+		metadata.LeaseID, metadata.ContainerID, metadata.Phase,
+	)
 }
 
 func ensureBaseMetadata(rootPath, snapshotter, rootfsChainID, policy string) error {
