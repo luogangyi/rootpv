@@ -512,6 +512,85 @@ func TestRecoveryRetainsCreateWrapperDuringHandoff(t *testing.T) {
 	}
 }
 
+func TestRecoveryRetainsCreateShimDuringHandoff(t *testing.T) {
+	shim := rootfsstate.ProcessIdentity{PID: 2, StartTime: 22}
+	states := []rootfsstate.State{
+		// A recovery scan can also hold an older phase while create advances.
+		{FormatVersion: rootfsstate.FormatFlatV1, Phase: rootfsstate.PhaseMounted},
+		{FormatVersion: rootfsstate.FormatFlatV1, Phase: rootfsstate.PhaseCreatingPending},
+		{FormatVersion: rootfsstate.FormatFlatV1, Phase: rootfsstate.PhaseCreatingRegistered},
+		{FormatVersion: rootfsstate.FormatDelegationV1, Phase: rootfsstate.PhaseCreated, RootfsEnabled: true},
+	}
+	for _, state := range states {
+		t.Run(state.Phase, func(t *testing.T) {
+			state.Shim = shim
+			processes := fakeProcessChecker{alive: map[rootfsstate.ProcessIdentity]bool{shim: true}}
+			// Wrapper and delegate have exited; task publication is still pending.
+			retained, err := retainRecoveredState(context.Background(), state, processes, fakeRuntimeStateChecker{})
+			if err != nil || !retained {
+				t.Fatalf("live create shim lost its rootfs before task publication: retained=%v err=%v", retained, err)
+			}
+		})
+	}
+}
+
+func TestReconcilerRetainsShimLeaseUntilTaskPublicationOrOwnerExit(t *testing.T) {
+	runtimeRoot, old, state := prepareDelegatedRecoveryState(t)
+	state.RuntimeProvider = "containerd"
+	state.Shim = rootfsstate.ProcessIdentity{PID: 2, StartTime: 22}
+	if err := rootfsstate.Save(runtimeRoot, state.ContainerID, state); err != nil {
+		t.Fatal(err)
+	}
+	abandonLease(t, old, state.LeaseID)
+
+	processes := fakeProcessChecker{alive: map[rootfsstate.ProcessIdentity]bool{state.Shim: true}}
+	cleaner := &fakeRecoveryCleaner{}
+	reconciler := Reconciler{
+		RuntimeRoot: runtimeRoot, Leases: NewLeaseManager("node-1", nil),
+		Processes: processes, Runtime: fakeRuntimeStateChecker{}, Cleaner: cleaner,
+	}
+	rootPath := filepath.Dir(state.MetaDir)
+	competitor := NewLeaseManager("node-1", nil)
+	assertRetained := func() {
+		t.Helper()
+		if err := reconciler.Reconcile(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if cleaner.calls != 0 {
+			t.Fatal("create handoff triggered destructive recovery cleanup")
+		}
+		if _, err := rootfsstate.Load(runtimeRoot, state.ContainerID); err != nil {
+			t.Fatalf("create state lost: %v", err)
+		}
+		if _, err := competitor.Acquire(context.Background(), recoveryAcquireRequest(rootPath, "other-container")); !containsError(err, "persistent_upper_in_use") {
+			t.Fatalf("create lease no longer excludes another writer: %v", err)
+		}
+	}
+
+	// Keep task publication paused across recovery, including daemon restart.
+	assertRetained()
+	abandonLease(t, reconciler.Leases, state.LeaseID)
+	reconciler.Leases = NewLeaseManager("node-1", nil)
+	assertRetained()
+
+	// Once published, a task is still retained if its original shim exits.
+	delete(processes.alive, state.Shim)
+	processes.alive[rootfsstate.ProcessIdentity{PID: state.Shim.PID, StartTime: state.Shim.StartTime + 1}] = true
+	reconciler.Runtime = fakeRuntimeStateChecker{present: true}
+	assertRetained()
+
+	// No task and no matching owner is a real orphan, even with PID reuse.
+	reconciler.Runtime = fakeRuntimeStateChecker{}
+	if err := reconciler.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	assertDelegatedStateCleaned(t, runtimeRoot, state, cleaner)
+	lease := acquireRecoveryLease(t, competitor, rootPath, "other-container")
+	if _, err := competitor.Release(context.Background(), lease.LeaseID); err != nil {
+		t.Fatal(err)
+	}
+}
+
 type runscRecoveryFixture struct {
 	proc, ns, nsenter, log string
 	state                  rootfsstate.State

@@ -57,6 +57,7 @@ type BaseMetadata struct {
 }
 
 type LeaseAcquireRequest struct {
+	Wrapper         rootfsstate.ProcessIdentity
 	RootPath        string
 	ContainerID     string
 	Namespace       string
@@ -106,8 +107,9 @@ type releasedLeaseRecord struct {
 }
 
 type LeaseManager struct {
-	nodeName string
-	now      func() time.Time
+	nodeName     string
+	now          func() time.Time
+	processAlive func(rootfsstate.ProcessIdentity) (bool, error)
 
 	// runtimeRoot 由 Reconcile 注入，用于定位 runtime state 以判定 lease.json 是否
 	// 属于“取租约后、运行态落盘前退出”留下的孤立租约。它单独用读写锁保护，避免
@@ -265,6 +267,10 @@ func (m *LeaseManager) Acquire(ctx context.Context, req LeaseAcquireRequest) (le
 	if err := m.ensureNoConflictingLease(req.RootPath); err != nil {
 		return Lease{}, err
 	}
+	// Only discard the previous mount evidence after proving its lease reusable.
+	if err := os.Remove(rootfsstate.MountIntentPath(filepath.Join(req.RootPath, "meta"))); err != nil && !os.IsNotExist(err) {
+		return Lease{}, fmt.Errorf("reset rootfs mount intent: %w", err)
+	}
 	if err := ensureBaseMetadata(req.RootPath, req.Snapshotter, req.RootfsChainID, req.BaseImagePolicy); err != nil {
 		return Lease{}, err
 	}
@@ -277,17 +283,19 @@ func (m *LeaseManager) Acquire(ctx context.Context, req LeaseAcquireRequest) (le
 	}
 	now := m.now().UTC()
 	metadata := LeaseMetadata{
-		FormatVersion: LeaseMetadataFormatV1,
-		LeaseID:       leaseID,
-		ContainerID:   req.ContainerID,
-		Namespace:     req.Namespace,
-		PodName:       req.PodName,
-		PodUID:        req.PodUID,
-		ContainerName: req.ContainerName,
-		NodeName:      m.nodeName,
-		Phase:         LeasePhaseAcquired,
-		AcquiredAt:    now,
-		UpdatedAt:     now,
+		WrapperPID:       req.Wrapper.PID,
+		WrapperStartTime: req.Wrapper.StartTime,
+		FormatVersion:    LeaseMetadataFormatV1,
+		LeaseID:          leaseID,
+		ContainerID:      req.ContainerID,
+		Namespace:        req.Namespace,
+		PodName:          req.PodName,
+		PodUID:           req.PodUID,
+		ContainerName:    req.ContainerName,
+		NodeName:         m.nodeName,
+		Phase:            LeasePhaseAcquired,
+		AcquiredAt:       now,
+		UpdatedAt:        now,
 	}
 	// 周期 Reconcile 与 create 并发运行，可能在入口检查之后才置位准入阻断。
 	// 在真正写入新的 lease.json 前持锁再校验一次，避免阻断生效后仍落下新租约。
@@ -699,19 +707,8 @@ func (m *LeaseManager) lockRootfs(file *os.File, rootPath string) error {
 	return nil
 }
 
-// reclaimOrphanHeld 回收本进程内残留的孤立租约：wrapper 在取得租约后、首次
-// 落盘运行态前退出时，租约仍留在 m.held 并持有 flock，但磁盘上没有 state.json。
-// 此时后续创建会被自己的旧 fd 永久阻塞，必须在这里释放。
-//
-// 前提与约束：孤立判定只看“运行态目录不存在”，不额外校验 wrapper 存活。acquired
-// 阶段尚未 BeginCreate，lease.json 与内存租约都没有记录 wrapper 的 PID/starttime，
-// 因此这里无法像 Recover 那样用 ProcessChecker 校验进程身份。该窗口（acquired 且
-// 尚未首次 saveState）内若同一 rootPath 被并发重复 create，理论上可能误回收仍存活
-// 的 wrapper 租约。正常运行中一个 PVC/rootPath 同时只有一个创建者，由上层调度保证
-// 不会并发重复 create，故该窗口不与之重叠；回收本身在 m.mu 下串行，与 Acquire 对
-// m.held 的增删互斥。该约束已固化在 docs/user-guide/deployment.md；若将来放开同一
-// rootPath 的并发创建，必须先为 acquired 阶段持久化 wrapper 身份并在此校验存活。
-// 相关回归用例见 lease_test.go 的同 daemon / 跨重启孤立与“运行态曾落盘仍受保护”三组。
+// reclaimOrphanHeld 只回收已确认创建者退出、尚未开始挂载且没有运行态的 acquired 租约。
+// 旧客户端未记录创建者身份时保持 fail-closed；不能仅凭目录缺失推断其已退出。
 func (m *LeaseManager) reclaimOrphanHeld(rootPath string) (bool, error) {
 	// 取舍说明：整个回收（含 writeJSONAtomic 与 releaseLeaseFile 关 fd）都在 m.mu
 	// 下串行执行，是有意为之——回收需要读改写 m.held 并落盘 lease.json，必须与
@@ -724,7 +721,7 @@ func (m *LeaseManager) reclaimOrphanHeld(rootPath string) (bool, error) {
 		if lease.rootPath != rootPath || lease.metadata.Phase != LeasePhaseAcquired {
 			continue
 		}
-		orphan, err := m.leaseUnreferenced(lease.metadata.ContainerID, leaseID)
+		orphan, err := m.leaseUnreferenced(lease.rootPath, lease.metadata)
 		if err != nil {
 			return false, fmt.Errorf("inspect orphan lease %q: %w", leaseID, err)
 		}
@@ -749,21 +746,39 @@ func (m *LeaseManager) reclaimOrphanHeld(rootPath string) (bool, error) {
 	return false, nil
 }
 
-// leaseUnreferenced 判断给定租约是否确实没有被任何 runtime state 引用。
-// 只有“容器运行态目录都不存在”才视为孤立：该目录由首次 saveState 创建，
-// 目录存在说明运行态曾经落盘（可能随后损坏或被删除），此时必须 fail-closed，
-// 交由恢复流程或人工确认，不能仅凭 state.json 缺失就覆盖写层。
-func (m *LeaseManager) leaseUnreferenced(containerID, leaseID string) (bool, error) {
+// leaseUnreferenced distinguishes interrupted initialization from lost runtime state.
+// A dead recorded owner and absent mount intent prove the write layer was never
+// used, even if Save left an empty directory or temporary file. Unknown owners,
+// surviving state, mount intent and inspection errors all keep the lease blocked.
+func (m *LeaseManager) leaseUnreferenced(rootPath string, metadata LeaseMetadata) (bool, error) {
 	runtimeRoot := m.runtimeRootPath()
-	if runtimeRoot == "" || containerID == "" || leaseID == "" {
+	owner := rootfsstate.ProcessIdentity{PID: metadata.WrapperPID, StartTime: metadata.WrapperStartTime}
+	if runtimeRoot == "" || metadata.ContainerID == "" || metadata.LeaseID == "" || !owner.Valid() {
 		// 无法确认运行态位置时保持 fail-closed。
 		return false, nil
 	}
-	containerDir := filepath.Join(runtimeRoot, containerID)
-	if _, err := os.Stat(containerDir); err == nil {
-		return false, nil
-	} else if !os.IsNotExist(err) {
-		return false, fmt.Errorf("inspect runtime state dir %s: %w", containerDir, err)
+	if metadata.NodeName == "" || metadata.NodeName != m.nodeName {
+		return false, nil // Local /proc cannot prove that a creator on another node exited.
+	}
+	check := m.processAlive
+	if check == nil {
+		check = processIdentityAlive
+	}
+	if alive, err := check(owner); alive || err != nil {
+		return false, err
+	}
+	// The durable intent survives removal of the entire runtime directory.
+	return pathsAbsent(rootfsstate.MountIntentPath(filepath.Join(rootPath, "meta")),
+		rootfsstate.Path(runtimeRoot, metadata.ContainerID))
+}
+
+func pathsAbsent(paths ...string) (bool, error) {
+	for _, path := range paths {
+		if _, err := os.Lstat(path); err == nil {
+			return false, nil
+		} else if !os.IsNotExist(err) {
+			return false, fmt.Errorf("inspect recovery evidence %s: %w", path, err)
+		}
 	}
 	return true, nil
 }
@@ -772,13 +787,16 @@ func (m *LeaseManager) leaseUnreferenced(containerID, leaseID string) (bool, err
 // released 状态再解锁，因此 lease.json 是重启后仍可靠的持久证据；它不依赖可能
 // 因磁盘故障而未落盘的恢复标记。
 //
-// 唯一允许覆盖的情况是“取租约后、运行态落盘前退出”留下的孤立租约：进程重启后
-// 旧的 flock 已随 fd 关闭而释放，但 lease.json 仍停在 acquired 且没有任何运行态
-// 目录引用它。若不回收，该持久写层将永远无法再次创建。此处用运行态目录的存在性
-// 精确区分该窗口与“运行态曾落盘后损坏/被删”的场景，后者仍保持 fail-closed。
+// acquired 仅在创建者已退出、运行态与持久挂载意图均不存在时允许替换。
+// 挂载意图由创建者在任何 Probe/Mount 前同步写入 PVC，因此 runtime 目录即使
+// 整个消失也不会抹掉写层曾被使用的证据；其他阶段及旧格式身份未知租约保持阻断。
 func (m *LeaseManager) ensureNoConflictingLease(rootPath string) error {
 	metadata, err := readLeaseMetadataFile(filepath.Join(rootPath, "meta", "lease.json"))
 	if os.IsNotExist(err) {
+		absent, inspectErr := pathsAbsent(rootfsstate.MountIntentPath(filepath.Join(rootPath, "meta")))
+		if inspectErr != nil || !absent {
+			return fmt.Errorf("persistent_upper_in_use: mount intent without lease metadata (inspection: %v)", inspectErr)
+		}
 		return nil
 	}
 	if err != nil {
@@ -788,7 +806,7 @@ func (m *LeaseManager) ensureNoConflictingLease(rootPath string) error {
 		return nil
 	}
 	if metadata.Phase == LeasePhaseAcquired {
-		orphan, err := m.leaseUnreferenced(metadata.ContainerID, metadata.LeaseID)
+		orphan, err := m.leaseUnreferenced(rootPath, metadata)
 		if err != nil {
 			return fmt.Errorf("persistent_upper_in_use: %w", err)
 		}

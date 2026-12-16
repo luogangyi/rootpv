@@ -313,7 +313,8 @@ func TestAcquireReclaimsOrphanLeaseExitedBeforeRuntimeState(t *testing.T) {
 	runtimeRoot := filepath.Join(t.TempDir(), "runtime")
 	manager := NewLeaseManager("node-1", nil)
 	manager.setRuntimeRoot(runtimeRoot)
-	req := testLeaseAcquireRequest(root, "container-1")
+	manager.processAlive = exitedCreator
+	req := initialLeaseRequest(root, "container-1")
 
 	first, err := manager.Acquire(context.Background(), req)
 	if err != nil {
@@ -345,10 +346,11 @@ func TestAcquireReclaimsOrphanLeaseExitedBeforeRuntimeState(t *testing.T) {
 func TestAcquireReclaimsOrphanLeaseAfterRestartBeforeRuntimeState(t *testing.T) {
 	root := newRootfsTarget(t)
 	runtimeRoot := filepath.Join(t.TempDir(), "runtime")
-	req := testLeaseAcquireRequest(root, "container-1")
+	req := initialLeaseRequest(root, "container-1")
 
 	old := NewLeaseManager("node-1", nil)
 	old.setRuntimeRoot(runtimeRoot)
+	old.processAlive = exitedCreator
 	lease, err := old.Acquire(context.Background(), req)
 	if err != nil {
 		t.Fatalf("Acquire: %v", err)
@@ -358,14 +360,14 @@ func TestAcquireReclaimsOrphanLeaseAfterRestartBeforeRuntimeState(t *testing.T) 
 
 	restarted := NewLeaseManager("node-1", nil)
 	restarted.setRuntimeRoot(runtimeRoot)
+	restarted.processAlive = exitedCreator
 	if _, err := restarted.Acquire(context.Background(), req); err != nil {
 		t.Fatalf("restarted Acquire should reclaim the orphan lease, got %v", err)
 	}
 }
 
 // TestAcquireKeepsProtectionWhenRuntimeStateWasPersisted 验证回收边界的另一侧：
-// 只要容器运行态目录存在（运行态曾落盘，即使 state.json 之后损坏或被删除），
-// 就必须保持 fail-closed，不能以“state 缺失”为由覆盖原写层。
+// 旧租约没有记录创建者身份时，即使只剩空目录也必须保持 fail-closed。
 func TestAcquireKeepsProtectionWhenRuntimeStateWasPersisted(t *testing.T) {
 	for _, restart := range []bool{false, true} {
 		name := "same-manager"
@@ -383,7 +385,7 @@ func TestAcquireKeepsProtectionWhenRuntimeStateWasPersisted(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Acquire: %v", err)
 			}
-			// 运行态目录由首次 saveState 创建：它存在即说明运行态曾经落盘。
+			// 无身份的旧租约无法区分初始化中断与状态曾落盘后被删。
 			if err := os.MkdirAll(filepath.Join(runtimeRoot, "container-1"), testDirMode); err != nil {
 				t.Fatal(err)
 			}

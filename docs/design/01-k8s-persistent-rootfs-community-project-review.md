@@ -625,6 +625,17 @@ RootPV 不提供跨 containerd、Linux VFS、PVC 和 OCI runtime 的全局事务
 - delete 完成前不释放 lease；
 - 所有不可判定中间状态均保留恢复锚点。
 
+### 13.5 初始化回收补充（2026-12-13）
+
+当前修复保留既有租约阶段和生命周期 RPC，在 `ResolveRootfs` 增加可选的创建者 PID/
+启动时间并写入 `acquired` 租约。OCI wrapper 和 Kata shim 在任何写层 Probe/Mount 前，
+通过文件 fsync、rename、目录 fsync 写入 PVC 的 `meta/mount-intent`；写入失败则中止。
+下一次 Acquire 仅可回收同节点、已确认创建者退出、无状态文件且无挂载意图的 acquired
+租约，允许首次 Save 遗留空目录或临时文件；检查错误或身份缺失均拒绝回收。正常 released
+租约在下一次申请时清除旧挂载意图。该补充沿用当前 PVC 元数据和 flock 的信任边界，
+不替代本文提出的可信锁目录与 dirfd 路径加固。升级和人工恢复边界见
+[部署指南](../user-guide/deployment.md#初始化中断后的租约回收)。
+
 ## 14. Kubernetes、containerd 与 OCI 边界
 
 | 系统 | RootPV 使用的接口 | RootPV 不做的事情 |

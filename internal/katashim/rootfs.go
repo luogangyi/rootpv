@@ -129,6 +129,11 @@ func (l *RootfsLifecycle) prepareCreate(ctx context.Context, spec *specs.Spec, r
 		return nil, err
 	}
 	resolve.Snapshotter, resolve.SnapshotKey, resolve.RootfsChainID = source.Snapshotter, source.SnapshotKey, source.RootfsChainID
+	owner, err := l.Identity(os.Getpid())
+	if err != nil || !owner.Valid() {
+		return nil, fmt.Errorf("read Kata rootfs owner: %v", err)
+	}
+	resolve.WrapperPID, resolve.WrapperStartTime = owner.PID, owner.StartTime
 	response, err := l.Rootfs.ResolveRootfs(ctx, resolve)
 	if err != nil {
 		return nil, err
@@ -143,6 +148,7 @@ func (l *RootfsLifecycle) prepareCreate(ctx context.Context, spec *specs.Spec, r
 		RuntimeAdapterID: l.AdapterID, RuntimeAdapterMode: string(l.Adapter.Mode), SourceHandler: l.Adapter.SourceHandler, RootfsHandler: l.Adapter.RootfsHandler, RuntimeType: l.Adapter.RuntimeType, DelegateBinary: l.Adapter.DelegateBinary,
 		ClusterAdapterDigest: l.Adapter.ClusterAdapterDigest, NodeResolvedDigest: l.Adapter.NodeResolvedDigest, RootfsEnabled: true,
 	}
+	state.Wrapper = owner
 	return &rootfsCreate{lifecycle: l, state: state, source: source, resolve: resolve, response: response}, nil
 }
 
@@ -153,10 +159,6 @@ func (c *rootfsCreate) save() error {
 func (c *rootfsCreate) mount() error {
 	l, state := c.lifecycle, &c.state
 	var err error
-	state.Wrapper, err = l.Identity(os.Getpid())
-	if err != nil {
-		return err
-	}
 	state.Shim, err = l.Identity(l.DelegatePID)
 	if err != nil {
 		return err
@@ -167,6 +169,9 @@ func (c *rootfsCreate) mount() error {
 	}
 	if err := c.save(); err != nil {
 		return err
+	}
+	if err := rootfsstate.RecordMountIntent(c.response.MetaDir, c.response.LeaseID); err != nil {
+		return fmt.Errorf("record Kata rootfs mount intent: %w", err)
 	}
 	if err := l.Mounter.Probe(c.response.UpperDir); err != nil {
 		return err
