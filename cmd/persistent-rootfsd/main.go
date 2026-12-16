@@ -23,8 +23,12 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync/atomic"
 	"syscall"
 	"time"
+
+	coordinationclient "k8s.io/client-go/kubernetes/typed/coordination/v1"
+	"k8s.io/client-go/rest"
 
 	"gitcode.com/openFuyao/rootpv/internal/crio"
 	"gitcode.com/openFuyao/rootpv/internal/httpapi"
@@ -84,20 +88,15 @@ func run(opts options) error {
 	if opts.runtimeProvider != "containerd" && opts.runtimeProvider != crio.Provider {
 		return fmt.Errorf("unsupported runtime provider %q", opts.runtimeProvider)
 	}
-	manager := rootfsd.NewManager(rootfsd.ManagerOptions{NodeName: opts.nodeName})
-
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	cleaner := rootfsd.NamespaceRecoveryCleaner{}
+	manager, err := newManager(ctx, opts)
+	if err != nil {
+		return err
+	}
+	var recoveryPending atomic.Bool
 	reconcile := func() error {
-		if err := manager.Reconcile(ctx, opts.runtimeRoot, cleaner); err != nil {
-			return err
-		}
-		if opts.runtimeProvider == crio.Provider {
-			store := crio.Storage{Client: crio.Client{Socket: opts.crioSocket}, Helper: opts.crioStorageHelper, StateRoot: opts.crioSourceRoot}
-			return store.Reap(ctx, opts.runtimeRoot, rootfsd.ProcProcessChecker{}.Alive)
-		}
-		return nil
+		return reconcileLifecycle(ctx, opts, manager, &recoveryPending)
 	}
 	if err := reconcile(); err != nil {
 		return err
@@ -122,12 +121,14 @@ func run(opts options) error {
 	if err := startRootfsdSocket(ctx, opts.rootfsdSocket, manager); err != nil {
 		return err
 	}
-	go node.StartPodReconciler(ctx, opts.nodeName, opts.kubeletRoot, manager, node.CapabilityOptions{RootfsdSocket: opts.rootfsdSocket, Disabled: !opts.publishNodeCapabilities})
+	go node.StartPodReconciler(ctx, opts.nodeName, opts.kubeletRoot, manager, node.CapabilityOptions{
+		RootfsdSocket: opts.rootfsdSocket, Disabled: !opts.publishNodeCapabilities,
+	})
 	startRuntimeDiscovery(ctx, opts)
 
 	metricsSrv := &http.Server{
 		Addr:              opts.metricsAddr,
-		Handler:           httpapi.NewHealthHandler(),
+		Handler:           httpapi.NewNodeHealthHandler(recoveryPending.Load),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	go func() {
@@ -142,6 +143,46 @@ func run(opts options) error {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	return metricsSrv.Shutdown(shutdownCtx)
+}
+
+func newManager(ctx context.Context, opts options) (*rootfsd.Manager, error) {
+	managerOpts := rootfsd.ManagerOptions{NodeName: opts.nodeName}
+	if opts.podNamespace != "" {
+		cfg, err := rest.InClusterConfig()
+		if err != nil {
+			return nil, fmt.Errorf("configure lease cleanup records: %w", err)
+		}
+		client, err := coordinationclient.NewForConfig(cfg)
+		if err != nil {
+			return nil, fmt.Errorf("create lease cleanup record client: %w", err)
+		}
+		managerOpts.CleanupRecords = rootfsd.NewLeaseCleanupStore(client.Leases(opts.podNamespace))
+	}
+	if managerOpts.CleanupRecords != nil {
+		go managerOpts.CleanupRecords.Run(ctx)
+	}
+	return rootfsd.NewManager(managerOpts), nil
+}
+
+func reconcileLifecycle(
+	ctx context.Context, opts options, manager *rootfsd.Manager, recoveryPending *atomic.Bool,
+) error {
+	err := manager.Reconcile(ctx, opts.runtimeRoot, rootfsd.NamespaceRecoveryCleaner{})
+	recoveryPending.Store(err != nil)
+	if err != nil {
+		var retry *rootfsd.RecoveryRetryError
+		if !errors.As(err, &retry) {
+			return err
+		}
+		log.Printf("rootfs lifecycle cleanup will retry: %v", retry)
+	}
+	if opts.runtimeProvider == crio.Provider {
+		store := crio.Storage{
+			Client: crio.Client{Socket: opts.crioSocket}, Helper: opts.crioStorageHelper, StateRoot: opts.crioSourceRoot,
+		}
+		return store.Reap(ctx, opts.runtimeRoot, rootfsd.ProcProcessChecker{}.Alive)
+	}
+	return nil
 }
 
 func startRuntimeDiscovery(ctx context.Context, opts options) {

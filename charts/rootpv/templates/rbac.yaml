@@ -216,6 +216,16 @@ rules:
   - rootpv-runtime-adapters
   verbs:
   - get
+# The node records verified cleanup when the original PVC path is unavailable.
+# A different node may consume the record after the volume is mounted again.
+- apiGroups:
+  - coordination.k8s.io
+  resources:
+  - leases
+  verbs:
+  - create
+  - get
+  - delete
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

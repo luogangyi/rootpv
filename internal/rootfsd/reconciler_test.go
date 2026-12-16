@@ -69,17 +69,6 @@ func TestReconcilerRetainsTrackedDelegatedRootfs(t *testing.T) {
 	}
 }
 
-func TestReconcilerCleansDelegatedStateWhenLeaseMetadataIsGone(t *testing.T) {
-	runtimeRoot := filepath.Join(t.TempDir(), "runtime")
-	state := delegatedRecoveryState(runtimeRoot, t.TempDir(), "missing-lease")
-	if err := rootfsstate.Save(runtimeRoot, state.ContainerID, state); err != nil {
-		t.Fatal(err)
-	}
-
-	cleaner := reconcileDelegatedState(t, runtimeRoot, fakeRuntimeStateChecker{})
-	assertDelegatedStateCleaned(t, runtimeRoot, state, cleaner)
-}
-
 func TestReconcilerCleansDeadOwnerOnlyAfterAllLeasesRecovered(t *testing.T) {
 	runtimeRoot := filepath.Join(t.TempDir(), "runtime")
 	rootPath := filepath.Join(t.TempDir(), "persistent")

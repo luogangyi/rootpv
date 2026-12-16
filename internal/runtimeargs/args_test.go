@@ -66,3 +66,16 @@ func TestRunscSavedGlobal(t *testing.T) {
 		})
 	}
 }
+
+func TestWithoutLog(t *testing.T) {
+	args := []string{"--log=/old", "--root", "/run/runc", "-log-format", "json", "-log", "/old", "--debug"}
+	got, err := WithoutLog(args)
+	if err != nil || !reflect.DeepEqual(got, []string{"--root", "/run/runc", "--debug"}) {
+		t.Fatalf("unexpected runtime flags %v, error %v", got, err)
+	}
+	for _, flags := range [][]string{{"--log"}, {"-log-format", "--root", "/run/runc"}} {
+		if _, err := WithoutLog(flags); err == nil {
+			t.Fatalf("accepted missing value in %v", flags)
+		}
+	}
+}
