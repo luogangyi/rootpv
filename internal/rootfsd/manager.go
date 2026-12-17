@@ -37,6 +37,7 @@ type ManagerOptions struct {
 	RegistrationWait time.Duration
 	RegistrationPoll time.Duration
 	MountInfoPath    string
+	CleanupRecords   *LeaseCleanupStore
 }
 
 type PodRootfs struct {
@@ -110,6 +111,7 @@ func NewManager(opts ManagerOptions) *Manager {
 		prepareLocks:     map[string]*rootfsPathLock{},
 	}
 	manager.leases = NewLeaseManager(manager.nodeName, manager.now)
+	manager.leases.cleanupRecords = opts.CleanupRecords
 	return manager
 }
 

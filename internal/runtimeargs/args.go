@@ -83,3 +83,31 @@ func RunscSavedGlobal(createArgs, deleteArgs []string) ([]string, string, error)
 	}
 	return deleteGlobal, deleteRoot, nil
 }
+
+// WithoutLog removes global flags that would reopen the original task's log.
+func WithoutLog(global []string) ([]string, error) {
+	result := make([]string, 0, len(global))
+	var pending string
+	for _, arg := range global {
+		if pending != "" {
+			if strings.HasPrefix(arg, "-") {
+				return nil, fmt.Errorf("missing value for runtime flag %s", pending)
+			}
+			pending = ""
+			continue
+		}
+		name, _, hasValue := strings.Cut(arg, "=")
+		switch name {
+		case "--log", "-log", "--log-format", "-log-format":
+			if !hasValue {
+				pending = name
+			}
+		default:
+			result = append(result, arg)
+		}
+	}
+	if pending != "" {
+		return nil, fmt.Errorf("missing value for runtime flag %s", pending)
+	}
+	return result, nil
+}

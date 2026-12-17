@@ -226,13 +226,39 @@ rm -f /run/rootpv/rootfs/.recovery-incomplete
 期间继续阻断新租约；处理磁盘问题后可先重建标记、再按上述流程人工确认后删除。
 在未确认写层无人使用前删除标记，可能导致多写者并发写同一 upper，造成数据损坏。
 
+### PVC 清理失败和重新挂载
+
+单个容器的恢复清理失败时，rootfsd 保留运行态，在下一轮协调重试。恢复删除会跳过
+已失效的日志路径，保留委托 runtime 的根目录参数，并通过 rootfsd 日志报告命令失败。
+
+正常释放需要将 `released` 写回 PVC。若旧挂载路径已消失，或恢复清理后写回租约遇到
+只读错误（`EROFS`），继续持有 `lease.lock` 可能阻止 kubelet 卸载旧卷。此时 rootfsd
+在清理挂载和委托 runtime 后再次确认旧任务已不存在，在 RootPV 安装命名空间创建带有
+`rootpv.openfuyao.cn/lease-cleanup=v1` 标签的 Kubernetes Lease 记录，成功后才关闭
+仍持有的锁文件并移除旧运行态。无法确认任务已退出、无法写入记录或租约写入遇到
+`ENOSPC` 时，rootfsd 会保留运行态和仍持有的锁，在后续协调中重试。
+
+PVC 重新挂载后，rootfsd 取得写层独占锁，核对清理记录与盘上的旧租约 ID、容器 ID 和
+节点名，继续执行镜像一致性等检查。新租约落盘后，rootfsd 在后台核对并删除匹配的旧记录。
+已释放和初始化中断的租约也会触发此检查。删除遇到临时错误时会有限次重试，队列满或
+重试耗尽会记录日志。队列仅保存在内存中，进程退出可能留下旧记录，旧记录不能用于新租约。
+
+节点 `/metrics` 中的 `persistent_rootfs_recovery_pending` 为 1 表示上轮协调仍有恢复任务
+需要重试，协调成功后恢复为 0。若连续多轮为 1，可在节点日志中查找
+`rootfs lifecycle cleanup will retry`，按容器 ID 排查挂载和权限错误。单卷重试期间
+`/healthz` 仍返回成功。此指标不统计已完成租约替换后的后台记录删除。
+
+使用自定义 RBAC 的部署须为节点服务账号在安装命名空间授予
+`coordination.k8s.io/leases` 的 `create`、`get`、`delete` 权限。
+
 ### 初始化中断后的租约回收
 
-回收由下一次对同一 `rootPath` 的 `Acquire` 触发；`Reconcile` 不主动扫描孤立的
-`lease.json`。仅当旧租约处于 `acquired`、记录了本节点创建者的 PID/启动时间、确认
-该进程已退出，且旧容器的 `state.json` 和 PVC 上的 `meta/mount-intent` 均不存在时，
-才允许重新申请。首次状态写入留下的空目录或 `state.json.tmp` 不再永久阻塞重试，
-新旧容器 ID 无需相同。同一 rootfsd 仍持有旧锁与 rootfsd 重启后的检查条件一致；
+没有清理记录时，初始化中断的回收由下一次对同一 `rootPath` 的 `Acquire` 触发。
+`Reconcile` 不主动扫描孤立的 `lease.json`。仅当旧租约处于 `acquired`、记录了本节点
+创建者的 PID 和启动时间、确认该进程已退出，且旧容器的 `state.json` 和 PVC 上的
+`meta/mount-intent` 均不存在时，才允许重新申请。首次状态写入留下的空目录或
+`state.json.tmp` 不再永久阻塞重试，新旧容器 ID 无需相同。同一 rootfsd 仍持有旧锁与
+rootfsd 重启后的检查条件一致。
 同进程回收若无法将旧租约写为 `released`，保留旧锁并返回错误。
 
 wrapper/Kata shim 在申请租约时记录创建者身份，并在任何写层 Probe/Mount 前同步写入

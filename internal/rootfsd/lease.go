@@ -107,9 +107,11 @@ type releasedLeaseRecord struct {
 }
 
 type LeaseManager struct {
-	nodeName     string
-	now          func() time.Time
-	processAlive func(rootfsstate.ProcessIdentity) (bool, error)
+	nodeName       string
+	now            func() time.Time
+	processAlive   func(rootfsstate.ProcessIdentity) (bool, error)
+	cleanupRecords *LeaseCleanupStore
+	writeLease     func(string, LeaseMetadata) error
 
 	// runtimeRoot 由 Reconcile 注入，用于定位 runtime state 以判定 lease.json 是否
 	// 属于“取租约后、运行态落盘前退出”留下的孤立租约。它单独用读写锁保护，避免
@@ -138,10 +140,11 @@ func NewLeaseManager(nodeName string, now func() time.Time) *LeaseManager {
 		now = time.Now
 	}
 	return &LeaseManager{
-		nodeName: nodeName,
-		now:      now,
-		held:     map[string]*heldLease{},
-		released: map[string]uint64{},
+		nodeName:   nodeName,
+		writeLease: writeLeaseMetadata,
+		now:        now,
+		held:       map[string]*heldLease{},
+		released:   map[string]uint64{},
 	}
 }
 
@@ -262,17 +265,18 @@ func (m *LeaseManager) Acquire(ctx context.Context, req LeaseAcquireRequest) (le
 	}()
 	// base.json 将持久写层绑定到确定的镜像 chain ID，阻止跨镜像错误复用。
 	// 在触碰 base/work 之前先确认磁盘上没有未释放的活动租约：这是重启后仍可
-	// 依赖的持久证据，避免恢复标记落盘失败时新租约覆盖原写层。唯一的例外是
-	// “取租约后、运行态落盘前退出”留下的孤立租约，见 ensureNoConflictingLease。
-	if err := m.ensureNoConflictingLease(req.RootPath); err != nil {
+	// 依赖的持久证据，避免恢复标记落盘失败时新租约覆盖原写层。回收前核对旧租约的
+	// 清理记录或初始化状态。
+	record, err := m.ensureNoConflictingLease(ctx, req.RootPath)
+	if err != nil {
+		return Lease{}, err
+	}
+	if err := ensureBaseMetadata(req.RootPath, req.Snapshotter, req.RootfsChainID, req.BaseImagePolicy); err != nil {
 		return Lease{}, err
 	}
 	// Only discard the previous mount evidence after proving its lease reusable.
 	if err := os.Remove(rootfsstate.MountIntentPath(filepath.Join(req.RootPath, "meta"))); err != nil && !os.IsNotExist(err) {
 		return Lease{}, fmt.Errorf("reset rootfs mount intent: %w", err)
-	}
-	if err := ensureBaseMetadata(req.RootPath, req.Snapshotter, req.RootfsChainID, req.BaseImagePolicy); err != nil {
-		return Lease{}, err
 	}
 	if err := cleanDir(filepath.Join(req.RootPath, "work")); err != nil {
 		return Lease{}, fmt.Errorf("clean persistent workdir: %w", err)
@@ -314,7 +318,7 @@ func (m *LeaseManager) Acquire(ctx context.Context, req LeaseAcquireRequest) (le
 		m.mu.Unlock()
 		return Lease{}, fmt.Errorf("recovery_incomplete: %s", reason)
 	}
-	writeErr := writeJSONAtomic(filepath.Join(req.RootPath, "meta", "lease.json"), metadata)
+	writeErr := m.writeLease(req.RootPath, metadata)
 	if writeErr == nil {
 		m.held[leaseID] = &heldLease{file: file, rootPath: req.RootPath, metadata: metadata}
 		m.forgetReleasedLocked(leaseID)
@@ -325,6 +329,9 @@ func (m *LeaseManager) Acquire(ctx context.Context, req LeaseAcquireRequest) (le
 	}
 	locked = false
 	file = nil
+	if record != nil {
+		m.cleanupRecords.consume(*record)
+	}
 	return Lease{LeaseID: leaseID, RootPath: req.RootPath}, nil
 }
 
@@ -387,7 +394,7 @@ func (m *LeaseManager) isReleased(leaseID string) bool {
 }
 
 func acquireRecoveryLock(state rootfsstate.State) (*recoveryLock, error) {
-	file, err := os.OpenFile(filepath.Join(state.MetaDir, "lease.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	file, err := os.OpenFile(filepath.Join(state.MetaDir, "lease.lock"), os.O_RDWR, 0)
 	if err != nil {
 		return nil, fmt.Errorf("open recovered lease lock: %w", err)
 	}
@@ -428,6 +435,10 @@ func (l *recoveryLock) release() error {
 	l.file = nil
 	l.locked = false
 	return releaseErr
+}
+
+func writeLeaseMetadata(rootPath string, metadata LeaseMetadata) error {
+	return writeJSONAtomic(filepath.Join(rootPath, "meta", "lease.json"), metadata)
 }
 
 // readLeaseMetadataFile 读取并反序列化指定路径的 lease.json，供恢复与冲突检查共用，
@@ -566,7 +577,7 @@ func (m *LeaseManager) RevokeCreate(ctx context.Context, leaseID, token string) 
 	before := lease.metadata
 	lease.metadata.AttemptStatus = AttemptStatusRevoked
 	lease.metadata.UpdatedAt = m.now().UTC()
-	if err := writeJSONAtomic(filepath.Join(lease.rootPath, "meta", "lease.json"), lease.metadata); err != nil {
+	if err := m.writeLease(lease.rootPath, lease.metadata); err != nil {
 		lease.metadata = before
 		return fmt.Errorf("write lease metadata: %w", err)
 	}
@@ -590,7 +601,7 @@ func (m *LeaseManager) Release(ctx context.Context, leaseID string) (bool, error
 	before := lease.metadata
 	lease.metadata.Phase = LeasePhaseReleased
 	lease.metadata.UpdatedAt = m.now().UTC()
-	if err := writeJSONAtomic(filepath.Join(lease.rootPath, "meta", "lease.json"), lease.metadata); err != nil {
+	if err := m.writeLease(lease.rootPath, lease.metadata); err != nil {
 		lease.metadata = before
 		return false, fmt.Errorf("write released lease metadata: %w", err)
 	}
@@ -603,6 +614,21 @@ func (m *LeaseManager) Release(ctx context.Context, leaseID string) (bool, error
 		return false, releaseErr
 	}
 	return true, nil
+}
+
+// dropCleanedLease closes the old fd only after cleanup evidence is durable
+// outside the missing or read-only PVC mount.
+func (m *LeaseManager) dropCleanedLease(leaseID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	lease := m.held[leaseID]
+	if lease == nil {
+		return nil
+	}
+	err := releaseLeaseFile(lease.file)
+	delete(m.held, leaseID)
+	m.rememberReleasedLocked(leaseID)
+	return err
 }
 
 func releaseLeaseFile(file *os.File) error {
@@ -665,7 +691,7 @@ func (m *LeaseManager) update(ctx context.Context, leaseID string, mutate func(*
 		return err
 	}
 	lease.metadata.UpdatedAt = m.now().UTC()
-	if err := writeJSONAtomic(filepath.Join(lease.rootPath, "meta", "lease.json"), lease.metadata); err != nil {
+	if err := m.writeLease(lease.rootPath, lease.metadata); err != nil {
 		lease.metadata = before
 		return fmt.Errorf("write lease metadata: %w", err)
 	}
@@ -731,7 +757,7 @@ func (m *LeaseManager) reclaimOrphanHeld(rootPath string) (bool, error) {
 		before := lease.metadata
 		lease.metadata.Phase = LeasePhaseReleased
 		lease.metadata.UpdatedAt = m.now().UTC()
-		if err := writeJSONAtomic(filepath.Join(lease.rootPath, "meta", "lease.json"), lease.metadata); err != nil {
+		if err := m.writeLease(lease.rootPath, lease.metadata); err != nil {
 			lease.metadata = before
 			return false, fmt.Errorf("release orphan lease %q: %w", leaseID, err)
 		}
@@ -787,34 +813,52 @@ func pathsAbsent(paths ...string) (bool, error) {
 // released 状态再解锁，因此 lease.json 是重启后仍可靠的持久证据；它不依赖可能
 // 因磁盘故障而未落盘的恢复标记。
 //
-// acquired 仅在创建者已退出、运行态与持久挂载意图均不存在时允许替换。
-// 挂载意图由创建者在任何 Probe/Mount 前同步写入 PVC，因此 runtime 目录即使
-// 整个消失也不会抹掉写层曾被使用的证据；其他阶段及旧格式身份未知租约保持阻断。
-func (m *LeaseManager) ensureNoConflictingLease(rootPath string) error {
-	metadata, err := readLeaseMetadataFile(filepath.Join(rootPath, "meta", "lease.json"))
+// 初始化中断仅在创建者已退出、运行态与挂载意图均不存在时允许回收。
+// 已完成运行态清理但未能在 PVC 标记 released 时，必须核对旧租约的清理记录。
+func (m *LeaseManager) ensureNoConflictingLease(ctx context.Context, rootPath string) (*leaseCleanupRecord, error) {
+	metaDir := filepath.Join(rootPath, "meta")
+	metadata, err := readLeaseMetadataFile(filepath.Join(metaDir, "lease.json"))
 	if os.IsNotExist(err) {
-		absent, inspectErr := pathsAbsent(rootfsstate.MountIntentPath(filepath.Join(rootPath, "meta")))
+		absent, inspectErr := pathsAbsent(rootfsstate.MountIntentPath(metaDir))
 		if inspectErr != nil || !absent {
-			return fmt.Errorf("persistent_upper_in_use: mount intent without lease metadata (inspection: %v)", inspectErr)
+			return nil, fmt.Errorf("persistent_upper_in_use: mount intent without lease metadata (inspection: %v)", inspectErr)
 		}
-		return nil
+		return nil, nil
 	}
 	if err != nil {
-		return fmt.Errorf("persistent_upper_in_use: read existing lease metadata: %w", err)
+		return nil, fmt.Errorf("persistent_upper_in_use: read existing lease metadata: %w", err)
+	}
+	var record *leaseCleanupRecord
+	if m.cleanupRecords != nil && metadata.FormatVersion == LeaseMetadataFormatV1 {
+		candidate := leaseCleanupRecord{
+			LeaseID: metadata.LeaseID, ContainerID: metadata.ContainerID, NodeName: metadata.NodeName,
+		}
+		if candidate.valid() {
+			record = &candidate
+		}
 	}
 	if metadata.Phase == LeasePhaseReleased {
-		return nil
+		return record, nil
 	}
 	if metadata.Phase == LeasePhaseAcquired {
 		orphan, err := m.leaseUnreferenced(rootPath, metadata)
 		if err != nil {
-			return fmt.Errorf("persistent_upper_in_use: %w", err)
+			return nil, fmt.Errorf("persistent_upper_in_use: %w", err)
 		}
 		if orphan {
-			return nil
+			return record, nil
 		}
 	}
-	return fmt.Errorf(
+	if record != nil {
+		found, err := m.cleanupRecords.Contains(ctx, *record)
+		if err != nil {
+			return nil, fmt.Errorf("persistent_upper_in_use: verify cleanup record: %w", err)
+		}
+		if found {
+			return record, nil
+		}
+	}
+	return nil, fmt.Errorf(
 		"persistent_upper_in_use: previous lease %q for container %q is not released (phase %q)",
 		metadata.LeaseID, metadata.ContainerID, metadata.Phase,
 	)

@@ -636,6 +636,18 @@ RootPV 不提供跨 containerd、Linux VFS、PVC 和 OCI runtime 的全局事务
 不替代本文提出的可信锁目录与 dirfd 路径加固。升级和人工恢复边界见
 [部署指南](../user-guide/deployment.md#初始化中断后的租约回收)。
 
+### 13.6 PVC 只读或旧挂载消失时的租约恢复
+
+恢复清理完成后，写回 `released` 若因旧路径消失或只读而失败，rootfsd 会重新查询
+runtime 的任务归属。仅当旧任务已不存在，且安装命名空间内已持久保存匹配旧租约、
+容器与节点身份的清理记录，才允许关闭旧锁文件，避免阻塞 kubelet 卸载卷。直接调用
+释放接口时仍需写回 PVC，失败后保留锁。初始化中断的判定仍使用 13.5 节的条件。
+
+后续申请在持有 PVC 文件锁时检查旧租约和清理记录。记录只对已确认清理的旧租约有效，
+不能绕过全局准入阻断或镜像检查。新租约落盘后，后台任务再次核对旧记录的身份，
+以 Kubernetes Lease 的 UID 和 resourceVersion 为删除前提，避免误删已替换或已修改的记录。
+权限和重试行为见[部署指南](../user-guide/deployment.md#pvc-清理失败和重新挂载)。
+
 ## 14. Kubernetes、containerd 与 OCI 边界
 
 | 系统 | RootPV 使用的接口 | RootPV 不做的事情 |

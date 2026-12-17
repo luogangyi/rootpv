@@ -59,11 +59,21 @@ type Reconciler struct {
 	writeMarker func(string, recoveryIncompleteMarker) error
 }
 
+// RecoveryRetryError reports per-container work that remains on disk for a
+// later reconciliation. The daemon can continue serving while it retries.
+type RecoveryRetryError struct{ cause error }
+
+func (e *RecoveryRetryError) Error() string { return e.cause.Error() }
+
+// Unwrap exposes the individual causes for error inspection.
+func (e *RecoveryRetryError) Unwrap() error { return e.cause }
+
 type recoveryResult struct {
 	recoveredStates map[string]struct{}
 	releasedStates  map[string]struct{}
 	missingLeases   map[string]struct{}
 	err             error
+	retryErr        error
 }
 
 // recoveredStateCleaner 汇集恢复清理所需的依赖和本轮恢复结果。
@@ -88,7 +98,14 @@ func (r Reconciler) Reconcile(ctx context.Context) error {
 	// 阻断，再继续恢复其余健康状态，避免守护进程既 CrashLoop 又放开新写者。
 	r.enforceRecoveryAdmission(corruptStates)
 	recovery := r.recoverStates(ctx, states)
-	return errors.Join(recovery.err, r.cleanupRecoveredStates(ctx, states, recovery), r.cleanupCRIORouting(ctx))
+	retryErr := errors.Join(recovery.retryErr, r.cleanupRecoveredStates(ctx, states, recovery))
+	if err := errors.Join(recovery.err, r.cleanupCRIORouting(ctx)); err != nil {
+		return errors.Join(err, retryErr)
+	}
+	if retryErr != nil {
+		return &RecoveryRetryError{cause: retryErr}
+	}
+	return nil
 }
 
 const recoveryIncompleteMarkerName = ".recovery-incomplete"
@@ -179,13 +196,18 @@ func (r Reconciler) recoverStates(ctx context.Context, states []rootfsstate.Stat
 		released, err := r.Leases.Recover(ctx, state)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
-				// PVC 已被 kubelet 删除时，lease 元数据会一并消失。此时没有
-				// 可释放的锁，但仍必须清除 host 上可能残留的 runtime/Overlay 状态。
+				// kubelet may have removed only the mount path. Clean the
+				// runtime and retain release evidence outside that path.
 				result.recoveredStates[state.ContainerID] = struct{}{}
 				result.missingLeases[state.ContainerID] = struct{}{}
 				continue
 			}
-			result.err = errors.Join(result.err, fmt.Errorf("recover lease for %s: %w", state.ContainerID, err))
+			recoverErr := fmt.Errorf("recover lease for %s: %w", state.ContainerID, err)
+			if recoverableStorageError(err) {
+				result.retryErr = errors.Join(result.retryErr, recoverErr)
+				continue
+			}
+			result.err = errors.Join(result.err, recoverErr)
 			continue
 		}
 		result.recoveredStates[state.ContainerID] = struct{}{}
@@ -194,6 +216,13 @@ func (r Reconciler) recoverStates(ctx context.Context, states []rootfsstate.Stat
 		}
 	}
 	return result
+}
+
+// Runtime state has already been loaded from the host. A transient error
+// accessing this particular lease on its PVC can be retried in a later pass.
+func recoverableStorageError(err error) bool {
+	return errors.Is(err, syscall.EROFS) || errors.Is(err, syscall.EIO) ||
+		errors.Is(err, syscall.ESTALE) || errors.Is(err, syscall.ETIMEDOUT)
 }
 
 func (r Reconciler) cleanupRecoveredStates(
@@ -261,16 +290,44 @@ func (c recoveredStateCleaner) cleanup(ctx context.Context, state rootfsstate.St
 	if err := c.cleaner.Cleanup(ctx, state); err != nil {
 		return fmt.Errorf("cleanup recovered state for %s: %w", state.ContainerID, err)
 	}
-	if _, missingLease := c.recovery.missingLeases[state.ContainerID]; missingLease {
-		return c.reconciler.finishRecoveredState(ctx, state)
-	}
-	if _, err := c.reconciler.Leases.Release(ctx, state.LeaseID); err != nil {
+	if err := c.releaseRecoveredLease(ctx, state); err != nil {
 		return fmt.Errorf("release recovered lease for %s: %w", state.ContainerID, err)
 	}
 	if err := c.reconciler.finishRecoveredState(ctx, state); err != nil {
 		return fmt.Errorf("remove recovered state for %s: %w", state.ContainerID, err)
 	}
 	return nil
+}
+
+func (c recoveredStateCleaner) releaseRecoveredLease(ctx context.Context, state rootfsstate.State) error {
+	leases := c.reconciler.Leases
+	if _, missing := c.recovery.missingLeases[state.ContainerID]; !missing {
+		_, err := leases.Release(ctx, state.LeaseID)
+		// A held lock can pin a read-only PVC mount and prevent kubelet from
+		// removing its path. Use the same verified cleanup record before
+		// closing the fd. Without a store, retain the lock and retry.
+		readOnly := errors.Is(err, syscall.EROFS) && leases.cleanupRecords != nil
+		if !errors.Is(err, os.ErrNotExist) && !readOnly {
+			return err
+		}
+	}
+	// The volume may still contain the old lease. Keep local state until the
+	// cleanup proof has been stored.
+	if leases.cleanupRecords == nil {
+		return fmt.Errorf("lease path missing and no cleanup record store is configured")
+	}
+	present, err := c.runtime.Present(ctx, state)
+	if err != nil {
+		return fmt.Errorf("verify old runtime task is gone: %w", err)
+	}
+	if present {
+		return fmt.Errorf("old runtime still owns task %s", state.ContainerID)
+	}
+	record := leaseCleanupRecord{LeaseID: state.LeaseID, ContainerID: state.ContainerID, NodeName: leases.nodeName}
+	if err := leases.cleanupRecords.Record(ctx, record); err != nil {
+		return fmt.Errorf("persist cleanup record: %w", err)
+	}
+	return leases.dropCleanedLease(state.LeaseID)
 }
 
 func (r Reconciler) removeRuntimeState(containerID string) error {
@@ -509,17 +566,16 @@ func (c NamespaceRecoveryCleaner) cleanupNamespace(ctx context.Context, state ro
 			return err
 		}
 	}
-	if state.RuntimeType == config.RunscRuntimeType {
-		present, err := processMountPresent(procRoot, 1, state.MergedDir)
-		if err != nil {
-			return fmt.Errorf("inspect runsc host mount: %w", err)
-		}
-		if present {
-			return fmt.Errorf("runsc host mount still present: %q", state.MergedDir)
-		}
-		return nil
+	// A propagated host mount can survive the original namespace or its
+	// unmount. Do not report cleanup complete while it still holds the upper.
+	present, err := processMountPresent(procRoot, 1, state.MergedDir)
+	if err != nil {
+		return fmt.Errorf("inspect recovered host mount: %w", err)
 	}
-	if holder == 0 {
+	if present {
+		return fmt.Errorf("recovered host mount still present: %q", state.MergedDir)
+	}
+	if holder == 0 || state.RuntimeType == config.RunscRuntimeType {
 		return nil
 	}
 	return c.deleteRecoveredDelegate(ctx, state, holder)
@@ -567,6 +623,12 @@ func (c NamespaceRecoveryCleaner) deleteRecoveredDelegate(ctx context.Context, s
 			return fmt.Errorf("runsc recovery requires saved absolute --root for %q; manual cleanup required", state.ContainerID)
 		}
 	}
+	// The original task directory may already be gone. Keep runtime routing
+	// flags (notably --root) and let recovery capture diagnostics on stderr.
+	global, err := runtimeargs.WithoutLog(global)
+	if err != nil {
+		return err
+	}
 	args := []string{"-t", strconv.Itoa(holder), "-m", "--", state.DelegateBinary}
 	args = append(args, global...)
 	args = append(args, "delete", "--force", state.ContainerID)
@@ -599,8 +661,11 @@ func findMountNamespaceHolder(procRoot string, inode uint64) (int, error) {
 			continue
 		}
 		info, err := os.Stat(filepath.Join(procRoot, entry.Name(), "ns", "mnt"))
-		if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
 			continue
+		}
+		if err != nil {
+			return 0, fmt.Errorf("inspect mount namespace for pid %d: %w", pid, err)
 		}
 		stat, ok := info.Sys().(*syscall.Stat_t)
 		if ok && stat.Ino == inode {
