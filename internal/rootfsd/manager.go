@@ -40,7 +40,15 @@ type ManagerOptions struct {
 	CleanupRecords   *LeaseCleanupStore
 }
 
+// AutoBinding pins the storage identity observed at registration. Verify must
+// bypass caches whenever a new container requests a writable lease.
+type AutoBinding struct {
+	PVCName, ExpectedPVCUID, ExpectedPVName string
+	Verify                                  func(context.Context) error
+}
+
 type PodRootfs struct {
+	AutoBinding  *AutoBinding
 	Namespace    string
 	PodName      string
 	PodUID       string
@@ -149,6 +157,9 @@ func (m *Manager) RegisterPod(ctx context.Context, pod PodRootfs) error {
 		}
 	}
 	if old, ok := m.pods[pod.PodUID]; ok {
+		if autoBindingChanged(old.AutoBinding, pod.AutoBinding) {
+			return fmt.Errorf("automatic PVC binding changed for Pod UID %q", pod.PodUID)
+		}
 		m.removePodLocked(old.PodUID)
 	}
 	m.pods[pod.PodUID] = pod
@@ -317,6 +328,9 @@ func (m *Manager) prepareResolvedRootfs(ctx context.Context, req apiv1alpha1.Res
 		return "", "", fmt.Errorf("PVC host path for volume %q is not known", target.spec.VolumeName)
 	}
 	rootPath := rootfsPath(pvcHostPath, target.spec)
+	if err := verifyAutoBindingForPrepare(ctx, target, req); err != nil {
+		return "", "", err
+	}
 	if req.Snapshotter == "" && req.RootfsChainID == "" {
 		return rootPath, "", m.preparePodSnapshot(ctx, target.pod, true)
 	}
@@ -788,6 +802,33 @@ func decodeMountInfoPath(value string) (string, error) {
 	return out.String(), nil
 }
 
+func autoBindingChanged(oldB, newB *AutoBinding) bool {
+	if oldB == nil {
+		return false
+	}
+	if newB == nil {
+		return true
+	}
+	return oldB.PVCName != newB.PVCName || oldB.ExpectedPVCUID != newB.ExpectedPVCUID || oldB.ExpectedPVName != newB.ExpectedPVName
+}
+
+func verifyAutoBindingForPrepare(ctx context.Context, target targetLookup, req apiv1alpha1.ResolveRootfsRequest) error {
+	binding := target.pod.AutoBinding
+	if binding == nil {
+		return nil
+	}
+	if req.Snapshotter == "" || req.RootfsChainID == "" {
+		return fmt.Errorf("automatic PVC requires flat-lowerdirs")
+	}
+	if binding.Verify == nil || binding.PVCName != target.spec.PVCName || binding.ExpectedPVCUID == "" || binding.ExpectedPVName == "" {
+		return fmt.Errorf("automatic PVC binding missing")
+	}
+	if err := binding.Verify(ctx); err != nil {
+		return fmt.Errorf("automatic PVC binding: %w", err)
+	}
+	return nil
+}
+
 func isSandbox(req apiv1alpha1.ResolveRootfsRequest) bool {
 	if req.ContainerName == "POD" {
 		return true
@@ -801,7 +842,15 @@ func isSandbox(req apiv1alpha1.ResolveRootfsRequest) bool {
 }
 
 func persistentRootfsRequested(req apiv1alpha1.ResolveRootfsRequest) bool {
-	return rootfs.LabelValue(req.Labels, rootfs.AnnotationEnabled, rootfs.SnapshotLabelEnabled) == "true"
+	for _, a := range []map[string]string{req.Labels, req.Annotations} {
+		if rootfs.PersistentRootfsEnabled(a) || rootfs.LabelValue(a, rootfs.SnapshotLabelEnabled) == "true" || rootfs.LabelValue(a, rootfs.AnnotationWrapperEnabled) == "true" {
+			return true
+		}
+		if _, ok := a[rootfs.AnnotationStorageClass]; ok || rootfs.LabelValue(a, rootfs.AnnotationStorageClass) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func hasCRIContainerIdentity(podUID, containerName string) bool {

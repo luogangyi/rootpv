@@ -83,8 +83,8 @@ Kata 继续负责 VM、guest 容器、exec、网络、设备和日志。Sandbox 
 
 清单的 local PV 路径为 /var/lib/rootpv/kata-test-data。先在选定节点创建该目录，
 确认它所在的文件系统支持 OverlayFS upper/work。PV/PVC 通过 volumeName 与 claimRef
-静态绑定，类名为 rootpv-local。实际文件系统须满足 OverlayFS 要求；存储策略 ConfigMap
-目前不构成强制类名准入保证。此清单不验证动态 CSI provisioning。
+静态绑定，类名为 rootpv-local。StorageClass 授权策略只适用于自动创建 PVC 的请求。
+此清单使用手动 PVC，未验证动态 CSI provisioning。
 
 ```bash
 # 在目标节点执行

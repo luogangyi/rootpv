@@ -25,9 +25,11 @@ import (
 	"syscall"
 	"time"
 
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 
+	"gitcode.com/openFuyao/rootpv/internal/autopvc"
 	"gitcode.com/openFuyao/rootpv/internal/config"
 	"gitcode.com/openFuyao/rootpv/internal/httpapi"
 	"gitcode.com/openFuyao/rootpv/internal/node"
@@ -44,6 +46,7 @@ func main() {
 	flag.BoolVar(&opts.runtimeAdapterCutover, "runtime-adapter-cutover", false, "Use Runtime Adapter admission configuration")
 	flag.StringVar(&opts.runtimeAdaptersConfig, "runtime-adapters-config", "", "Runtime Adapter configuration file")
 	flag.BoolVar(&opts.runtimeAdapterDiscovery, "runtime-adapter-discovery", true, "Discover runtime adapters and generate the catalog ConfigMap")
+	flag.StringVar(&opts.storagePolicyPath, "storage-policy-config", "/etc/persistent-rootfs/storagePolicy.yaml", "Auto PVC policy file")
 	flag.Parse()
 
 	if err := run(opts); err != nil {
@@ -60,6 +63,7 @@ type options struct {
 	runtimeAdapterCutover   bool
 	runtimeAdaptersConfig   string
 	runtimeAdapterDiscovery bool
+	storagePolicyPath       string
 }
 
 type configStore struct{ value atomic.Value }
@@ -77,32 +81,17 @@ func run(opts options) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	metricsSrv := &http.Server{
-		Addr:              opts.metricsAddr,
-		Handler:           httpapi.NewHealthHandler(),
-		ReadHeaderTimeout: 5 * time.Second,
-	}
-	go func() {
-		log.Printf("controller health server listening on %s", opts.metricsAddr)
-		if err := metricsSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Printf("controller health server error: %v", err)
-			stop()
-		}
-	}()
+	metricsSrv := startHTTPServer(httpServerSpec{
+		addr:    opts.metricsAddr,
+		handler: httpapi.NewHealthHandler(),
+		label:   "controller health server",
+	}, stop)
 
-	cfg, err := loadControllerConfig(opts)
+	cfg, err := buildControllerConfig(opts)
 	if err != nil {
 		return err
 	}
-	cfg.RuntimeClassMode = config.RuntimeClassMode(opts.runtimeClassMode)
-	switch cfg.RuntimeClassMode {
-	case "", config.RuntimeClassModeInject:
-		cfg.RuntimeClassMode = config.RuntimeClassModeInject
-	case config.RuntimeClassModePreserve:
-	default:
-		return fmt.Errorf("unsupported runtime class mode %q", opts.runtimeClassMode)
-	}
-
+	autoClient := prepareAutoPVCClient(&cfg)
 	store := newConfigStore(cfg)
 	if opts.runtimeAdapterDiscovery {
 		if err := startRuntimeCatalogReconciler(ctx, store, os.Getenv("POD_NAMESPACE")); err != nil {
@@ -110,23 +99,89 @@ func run(opts options) error {
 		}
 	}
 
-	webhookSrv := &http.Server{
-		Addr:              opts.addr,
-		Handler:           httpapi.NewAdmissionHandlerWithConfigProvider(store.Current),
-		ReadHeaderTimeout: 5 * time.Second,
+	// With discovery enabled, RunPeriodically has already attempted the first sync.
+	var controllers wait.Group
+	if cfg.StoragePolicy.AutoPVC.Enabled {
+		controllers.Start(func() { autopvc.Run(ctx, autoClient, store.Current) })
+		defer controllers.Wait()
 	}
-	go func() {
-		log.Printf("controller webhook server listening on %s", opts.addr)
-		if err := webhookSrv.ListenAndServeTLS(opts.certFile, opts.keyFile); err != nil && err != http.ErrServerClosed {
-			log.Printf("controller webhook server error: %v", err)
-			stop()
-		}
-	}()
+
+	webhookSrv := startHTTPServer(httpServerSpec{
+		addr:     opts.addr,
+		handler:  httpapi.NewAdmissionHandlerWithConfigProvider(store.Current),
+		label:    "controller webhook server",
+		certFile: opts.certFile,
+		keyFile:  opts.keyFile,
+	}, stop)
 
 	<-ctx.Done()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	return errors.Join(webhookSrv.Shutdown(shutdownCtx), metricsSrv.Shutdown(shutdownCtx))
+}
+
+type httpServerSpec struct {
+	addr     string
+	handler  http.Handler
+	label    string
+	certFile string
+	keyFile  string
+}
+
+func startHTTPServer(spec httpServerSpec, stop context.CancelFunc) *http.Server {
+	srv := &http.Server{Addr: spec.addr, Handler: spec.handler, ReadHeaderTimeout: 5 * time.Second}
+	go func() {
+		log.Printf("%s listening on %s", spec.label, spec.addr)
+		var err error
+		if spec.certFile != "" {
+			err = srv.ListenAndServeTLS(spec.certFile, spec.keyFile)
+		} else {
+			err = srv.ListenAndServe()
+		}
+		if err != nil && err != http.ErrServerClosed {
+			log.Printf("%s error: %v", spec.label, err)
+			stop()
+		}
+	}()
+	return srv
+}
+
+func buildControllerConfig(opts options) (config.Config, error) {
+	cfg, err := loadControllerConfig(opts)
+	if err != nil {
+		return config.Config{}, err
+	}
+	mode, err := normalizeRuntimeClassMode(opts.runtimeClassMode)
+	if err != nil {
+		return config.Config{}, err
+	}
+	cfg.RuntimeClassMode = mode
+	configureStorage(&cfg, opts.storagePolicyPath, os.Getenv("POD_NAMESPACE"), os.Getenv("POD_SERVICE_ACCOUNT"))
+	return cfg, nil
+}
+
+func normalizeRuntimeClassMode(raw string) (config.RuntimeClassMode, error) {
+	switch config.RuntimeClassMode(raw) {
+	case "", config.RuntimeClassModeInject:
+		return config.RuntimeClassModeInject, nil
+	case config.RuntimeClassModePreserve:
+		return config.RuntimeClassModePreserve, nil
+	default:
+		return "", fmt.Errorf("unsupported runtime class mode %q", raw)
+	}
+}
+
+func prepareAutoPVCClient(cfg *config.Config) kubernetes.Interface {
+	if !cfg.StoragePolicy.AutoPVC.Enabled {
+		return nil
+	}
+	client, err := controllerClient()
+	if err != nil {
+		log.Printf("disabling automatic PVC creation: %v", err)
+		cfg.StoragePolicy = config.StoragePolicy{}
+		return nil
+	}
+	return client
 }
 
 func loadControllerConfig(opts options) (config.Config, error) {
@@ -142,11 +197,7 @@ func startRuntimeCatalogReconciler(ctx context.Context, store *configStore, name
 	if namespace == "" {
 		namespace = "rootpv-system"
 	}
-	restConfig, err := rest.InClusterConfig()
-	if err != nil {
-		return fmt.Errorf("runtime catalog discovery requires in-cluster config: %w", err)
-	}
-	client, err := kubernetes.NewForConfig(restConfig)
+	client, err := controllerClient()
 	if err != nil {
 		return err
 	}
@@ -164,4 +215,28 @@ func startRuntimeCatalogReconciler(ctx context.Context, store *configStore, name
 	}
 	node.RunPeriodically(ctx, 2*time.Second, sync)
 	return nil
+}
+
+func controllerClient() (kubernetes.Interface, error) {
+	restConfig, err := rest.InClusterConfig()
+	if err != nil {
+		return nil, fmt.Errorf("controller requires in-cluster config: %w", err)
+	}
+	return kubernetes.NewForConfig(restConfig)
+}
+
+func configureStorage(cfg *config.Config, path, ns, sa string) {
+	cfg.StoragePolicy = config.StoragePolicy{}
+	cfg.ControllerUser = ""
+	if ns == "" || sa == "" {
+		log.Print("autoPVC disabled: missing controller identity")
+		return
+	}
+	cfg.ControllerUser = "system:serviceaccount:" + ns + ":" + sa
+	policy, err := config.LoadStoragePolicy(path, ns)
+	if err != nil {
+		log.Printf("autoPVC disabled: %v", err)
+		return
+	}
+	cfg.StoragePolicy = policy
 }

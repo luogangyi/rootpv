@@ -15,8 +15,9 @@ spec:
     metadata:
       labels:
 {{ include "rootpv.controllerLabels" . | nindent 8 }}
-      {{- with .Values.controller.podAnnotations }}
       annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+      {{- with (omit .Values.controller.podAnnotations "checksum/config") }}
 {{ toYaml . | nindent 8 }}
       {{- end }}
     spec:
@@ -46,9 +47,14 @@ spec:
         - --runtime-adapter-discovery=true
         {{- end }}
         - --runtime-class-mode={{ .Values.controller.runtimeClassMode }}
+        - --storage-policy-config=/etc/persistent-rootfs/storagePolicy.yaml
         - --tls-cert-file=/tls/tls.crt
         - --tls-private-key-file=/tls/tls.key
         env:
+        - name: POD_SERVICE_ACCOUNT
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.serviceAccountName
         - name: POD_NAMESPACE
           valueFrom:
             fieldRef:
@@ -86,6 +92,7 @@ spec:
       volumes:
       - name: config
         configMap:
+          optional: true
           name: {{ include "rootpv.configMapName" . }}
           items:
           {{- if not .Values.runtimeAdapterDiscovery.enabled }}

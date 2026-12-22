@@ -21,7 +21,10 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/kubernetes/scheme"
+	typed "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/record"
 
 	"gitcode.com/openFuyao/rootpv/internal/rootfs"
 	"gitcode.com/openFuyao/rootpv/internal/rootfsd"
@@ -36,12 +39,17 @@ func StartPodReconciler(ctx context.Context, nodeName, kubeletRoot string, manag
 	if !ok {
 		return
 	}
+	events := record.NewBroadcaster(record.WithContext(ctx))
+	defer events.Shutdown()
+	events.StartRecordingToSink(&typed.EventSinkImpl{Interface: client.CoreV1().Events("")})
+	resolver := newPVCResolver(client)
+	resolver.events = events.NewRecorder(scheme.Scheme, corev1.EventSource{Component: "persistent-rootfsd", Host: nodeName})
 	reconciler := &podReconciler{
 		client:      client,
 		nodeName:    nodeName,
 		kubeletRoot: kubeletRoot,
 		manager:     manager,
-		pvNames:     newPVCResolver(client),
+		pvNames:     resolver,
 	}
 	reconciler.run(ctx, capabilities)
 }
@@ -168,7 +176,7 @@ func (r *podReconciler) podRootfs(ctx context.Context, pod *corev1.Pod, enabled 
 	if r.pvNames != nil {
 		resolvePV = r.pvNames.PVName
 	}
-	podRootfs, ok, err := PodRootfsFromPod(ctx, pod, r.kubeletRoot, resolvePV)
+	podRootfs, ok, err := podRootfsFromPod(ctx, pod, r.kubeletRoot, resolvePV, r.pvNames)
 	if err != nil {
 		if enabled {
 			log.Printf("pod %s/%s rootfs not ready: %v", pod.Namespace, pod.Name, err)
@@ -197,10 +205,30 @@ func PodRootfsFromPod(
 	kubeletRoot string,
 	pvNames rootfsd.PVNameResolver,
 ) (rootfsd.PodRootfs, bool, error) {
+	return podRootfsFromPod(ctx, pod, kubeletRoot, pvNames, nil)
+}
+
+func podRootfsFromPod(ctx context.Context, pod *corev1.Pod, kubeletRoot string, pvNames rootfsd.PVNameResolver, resolver *pvcResolver) (rootfsd.PodRootfs, bool, error) {
 	volumes := rootfs.PodPVCVolumes(pod)
 	specs, enabled, err := rootfs.ParsePodSpec(pod.Annotations, rootfs.PodContainerNames(pod), volumes)
-	if err != nil || !enabled {
-		return rootfsd.PodRootfs{}, enabled, err
+	var binding *rootfsd.AutoBinding
+	if rootfs.AutoPod(pod) {
+		if err == nil {
+			binding, err = resolver.resolveAuto(ctx, pod, specs)
+		}
+		if err != nil || binding == nil {
+			if err == nil {
+				err = fmt.Errorf("automatic PVC binding unavailable")
+			}
+			resolver.reportMismatch(pod, err)
+			return rootfsd.PodRootfs{}, true, err
+		}
+		pvName := binding.ExpectedPVName
+		pvNames = func(context.Context, string, string, string) (string, error) { return pvName, nil }
+	} else {
+		if err != nil || !enabled {
+			return rootfsd.PodRootfs{}, enabled, err
+		}
 	}
 	pvcHostPaths, err := resolvePVCHostPaths(ctx, pod, kubeletRoot, specs, pvNames)
 	if err != nil {
@@ -213,6 +241,7 @@ func PodRootfsFromPod(
 		NodeName:     pod.Spec.NodeName,
 		Containers:   rootfs.PodContainerNames(pod),
 		PVCHostPaths: pvcHostPaths,
+		AutoBinding:  binding,
 		Specs:        specs,
 	}, true, nil
 }
@@ -276,5 +305,5 @@ func resolvePVName(
 }
 
 func rootfsEnabled(pod *corev1.Pod) bool {
-	return rootfs.PersistentRootfsEnabled(pod.Annotations)
+	return rootfs.AutoPod(pod) || rootfs.PersistentRootfsEnabled(pod.Annotations)
 }

@@ -40,3 +40,33 @@ func TestLoadControllerConfigRejectsMissingAdapterFileInCutoverMode(t *testing.T
 		t.Fatal("expected missing adapter config error")
 	}
 }
+
+func TestStoragePolicyIsolatedFromRuntimeDiscovery(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "storagePolicy.yaml")
+	good := []byte("allowStorageClasses: [ssd]\nautoPVC: {enabled: true, namespaces: [demo], defaultSize: 10Gi}")
+	for _, discovery := range []bool{false, true} {
+		cfg, err := loadControllerConfig(options{runtimeAdapterDiscovery: discovery})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(path, good, 0600); err != nil {
+			t.Fatal(err)
+		}
+		configureStorage(&cfg, path, "custom", "controller")
+		if cfg.ControllerUser != "system:serviceaccount:custom:controller" || cfg.AuthorizeAutoPVC("demo", "ssd") != nil {
+			t.Fatal("missing storage policy or identity")
+		}
+		badConfigs := []struct{ path, ns, sa string }{
+			{path: path, ns: "custom", sa: ""},
+			{path: path, ns: "", sa: "controller"},
+			{path: path + "-missing", ns: "custom", sa: "controller"},
+			{path: path, ns: "demo", sa: "controller"},
+		}
+		for _, input := range badConfigs {
+			configureStorage(&cfg, input.path, input.ns, input.sa)
+			if cfg.StoragePolicy.AutoPVC.Enabled || cfg.AuthorizeAutoPVC("demo", "ssd") == nil || cfg.RuntimeAdapterCutover != discovery {
+				t.Fatal("invalid configuration must disable only automatic provisioning")
+			}
+		}
+	}
+}

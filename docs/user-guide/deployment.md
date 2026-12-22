@@ -58,8 +58,8 @@ nodeAgent:
 kubeletRoot 必须是 kubelet 实际使用的宿主机路径；hostPaths.kubelet 与其匹配。
 allowedOverlaySnapshotRoots 同样使用 shim 在宿主机看到的真实路径。
 更多参数见 [Helm Chart 说明](../../charts/rootpv/README.md)。
-当前 config.storagePolicy 仅渲染为 ConfigMap，Controller 尚未读取该文件来强制执行
-StorageClass allowlist；设置类名不能代替存储能力验证或作为已落实的准入隔离保证。
+Controller 启动时读取 `storagePolicy.yaml`，只对自动建盘执行授权检查。
+管理员仍需验证实际文件系统和 OverlayFS 能力。
 
 ## GitOps 或直接应用渲染后的清单
 
@@ -166,6 +166,99 @@ kubectl -n rootpv-system get configmap rootpv-runtime-adapters -o yaml
 openfuyao.cn/rootpv-adapter-kata-qemu-v2 标签。Pod 能力标签与具体 adapter 就绪标签均需确认。
 若 inventory 报告 runtime_digest_unavailable，检查 Kata ConfigPath 的可读性和 node-agent 日志；
 摘要生成失败的 handler 不会被标记 resolved，reconcile 阶段的摘要错误会阻止此次配置和 registry 写入。
+
+## 按 StorageClass 自动创建 PVC
+
+默认关闭。先以关闭状态升级全部 Controller、Webhook 和节点。检查以下条件后再授权业务命名空间。
+
+- 默认调度器必须遵守 `spec.schedulingGates`。在 Kubernetes 1.29 确认 `PodSchedulingReadiness` 已启用。
+  使用 `runtimeClassMode: inject`、`flat-lowerdirs` 和就绪的 RootPV RuntimeClass。
+- 两个 Pod Webhook 的选择器须覆盖目标 Pod，`failurePolicy` 为 `Fail`。保留 PVC 校验 Webhook 的集群范围及标签选择器。
+  执行 `kubectl get pvc -A -l openfuyao.cn/rootfs-auto-pvc`，确认历史标签来源。来源不明时先排查，避免复用外部数据。
+- 按租户隔离命名空间。能够提交 Pod 的用户可以间接申请存储，并可能通过同名 Pod 读到历史数据。
+  使用 ResourceQuota 限制 PVC 数量和总容量，限制 `pods/binding` 和 `pods/ephemeralcontainers` 写权限。
+- 存储类须支持 Filesystem、ReadWriteOnce 和 OverlayFS 的 upper/work。动态 CSI 需要已有的 provisioner，
+  local 静态存储需要管理员预备匹配的 PV。RootPV 不创建 PV 或 StorageClass。
+
+### 管理员配置
+
+为已存在的 `demo` 命名空间启用时，把以下配置合并到当前 Helm values，保留原镜像、节点选择和运行时配置。
+
+```yaml
+config:
+  storagePolicy:
+    allowStorageClasses: [fast-ssd]
+    denyStorageClasses: [nfs, cephfs]
+    autoPVC:
+      enabled: true
+      namespaces: [demo]
+      defaultSize: 10Gi
+```
+
+黑名单优先，只允许精确匹配的合法非空类名。首次申请使用 `defaultSize`，修改默认值不会调整已保留的盘。
+Helm 通过 `checksum/config` 滚动 Controller。启用 `rbac.create` 时会在每个授权命名空间创建 RoleBinding。
+使用静态清单时，将 `storagePolicy` 下的内容写入 `20-config.yaml` 的 `data.storagePolicy.yaml`，
+按 `10-rbac.yaml` 末尾示例逐个授权，再更新 ConfigMap 并执行以下命令。使用外部 RBAC 时也要单独授权。
+
+```bash
+kubectl -n demo create rolebinding persistent-rootfs-auto-pvc \
+  --clusterrole=persistent-rootfs-auto-pvc \
+  --serviceaccount=rootpv-system:persistent-rootfs-controller \
+  --dry-run=client -o yaml | kubectl apply -f -
+kubectl -n rootpv-system rollout restart deploy/persistent-rootfs-controller
+kubectl -n rootpv-system rollout status deploy/persistent-rootfs-controller
+```
+
+自定义安装时替换安装命名空间和 ServiceAccount。存储策略文件缺失、无效或 Controller 身份缺失时，
+自动请求会被拒绝。检查 Controller 日志和 `POD_NAMESPACE`、`POD_SERVICE_ACCOUNT` 的 Downward API 配置。
+
+### 提交和验证
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: order-api
+  namespace: demo
+  annotations:
+    openfuyao.cn/rootfs-storage-class: fast-ssd
+spec:
+  containers:
+  - name: api
+    image: busybox:1.36.1
+    command: [sh, -c, "while true; do sleep 60; done"]
+```
+
+使用固定名称或 StatefulSet 的稳定序号。只有 `generateName` 的请求、自定义调度器和预填 `nodeName` 的请求会被拒绝。
+默认选择所有普通容器。单选使用 `openfuyao.cn/rootfs-container: api`，多选使用
+`openfuyao.cn/rootfs.spec: '[{"containerName":"api"},{"containerName":"worker"}]'`。两者互斥。
+每个 Pod 只申请一个 PVC，每个目标独占 `containers/<容器名>/{upper,work,meta}`。
+保持镜像链一致。更多组合见[兼容矩阵](../design/08-storageclass-auto-pvc-design.md#13-注解兼容性与优先级矩阵)。
+
+```bash
+kubectl -n demo describe pod order-api
+kubectl -n demo get pvc -l openfuyao.cn/rootfs-auto-pvc=v1
+kubectl -n demo exec order-api -- sh -c 'echo order-42 >/order-id.txt; sync'
+```
+
+| 现象 | 检查和处理 |
+| --- | --- |
+| `SchedulingGated` | 查看 `StorageClassNotFound`、`AutoPVCCreateFailed`、`AutoPVCConflict`。检查类名、配额、RoleBinding 和同名 PVC 的归属。修复后自动重试 |
+| 调度门已移除，PVC 仍 Pending | 对于 `WaitForFirstConsumer`，调度后才能供卷。检查拓扑、PV 库存和 CSI 事件 |
+| `AutoPVCBindingMismatch` | 停止重建，核对 Pod 的 `rootfs-pvc-uid`、PVC UID 和 PV `claimRef`。不要强制解锁或清空数据 |
+
+### 数据保留与回滚
+
+删除 Pod 或缩容后 PVC 仍占用配额并可能计费。原命名空间同名重建后执行
+`kubectl -n demo exec order-api -- cat /order-id.txt` 可验证复用。PVC 的 `openfuyao.cn/rootfs-identity`
+记录原命名空间和 Pod 名，`openfuyao.cn/rootfs-created-for-uid` 只用于区分首次建盘和复用事件。
+确认无使用方、挂载与活动租约，完成备份后再由管理员删除闲置 PVC。删除影响盘内所有容器，
+下次同名创建会申请空盘，底层数据按 PV 回收策略处置。
+
+回滚前暂停新的自动申请，先处理仍带 `openfuyao.cn/rootfs-pvc-ready` 的 Pod。
+在重建模板里移除存储类注解，显式开启 RootPV，声明 `rootpv-auto` 卷并引用原 `claimName`。
+沿用原容器名和 `containers/<容器名>` 路径。多目标使用[完整条目](../design/08-storageclass-auto-pvc-design.md#32-变更准入)。
+确认重建后可读原数据，再关闭自动建盘、降级组件并撤销新增的授权和 PVC 校验规则。
 
 ## 启用持久 rootfs
 

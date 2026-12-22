@@ -20,6 +20,7 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/tools/record"
 )
 
 // pvcResolver 实现 rootfsd.PVNameResolver：把 PVC 解析为其绑定的 PV 名。
@@ -34,6 +35,7 @@ import (
 // 周期清理，避免长期运行的节点上随历史 Pod/PVC 无限增长。
 type pvcResolver struct {
 	client kubernetes.Interface
+	events record.EventRecorder
 	ttl    time.Duration
 
 	mu      sync.Mutex

@@ -2,7 +2,7 @@
 
 ## 部署与使用
 
-- [部署指南](user-guide/deployment.md)：构建镜像、Helm/渲染清单安装、路径配置、就绪和卸载。
+- [部署指南](user-guide/deployment.md)：构建镜像、Helm/渲染清单安装、按 StorageClass 自动创建 PVC、路径配置、就绪和卸载。
 - [OpenKruise Agents 使用指南](user-guide/openkruise-agents.md)：每 Sandbox 独立系统盘、Stop/SDK 生命周期配置，以及 runc/Kata/gVisor 功能和故障验证结果。
 - [CRI-O 使用指南](user-guide/cri-o.md)：部署参数、存储保护、runtime 前提及当前验证边界。
 - [域名迁移指南](user-guide/domain-migration.md)：openfuyao.cn 协议键、替换脚本与已有安装升级。
@@ -21,6 +21,7 @@
 - [Kata task shim 设计](design/05-kata-qemu-task-shim-adapter-design.md)：QEMU 接入、共享 sandbox 和写层生命周期。
 - [gVisor runsc adapter 设计](design/06-gvisor-runsc-runtime-adapter-design.md)：shim 配置克隆、写入透传与 gofer 清理。
 - [CRI-O 适配设计](design/07-cri-o-runtime-adapter-design.md)：官方 CRI-O + runc 的配置、存储引用、生命周期及验收范围。
+- [按 StorageClass 自动创建根盘 PVC](design/08-storageclass-auto-pvc-design.md)：确定性单盘分目录模型、准入规范化、调度门放行、PVC 归属保护与节点实查闭环。
 
 ## 兼容性与测试证据
 
@@ -38,5 +39,6 @@
 - [Ascend 950DT 功能验收](../tests/e2e/results/ascend-950-2026-11-12.md)：厂商 udma 配置、8 个 NPU 实算、三代持久化、服务重启后计算及 Webhook/catalog。
 
 - [CRI-O 验收记录](../tests/e2e/results/cri-o-runc-2026-11-16.md)：官方 CRI-O + runc 的全流程及 containerd 回归，列出未覆盖项。
+- [自动创建 PVC 验证记录](../tests/e2e/results/auto-pvc-2026-12-22.md)：local PV、CSI HostPath、云硬盘 CSI 串行与带门 Pod 跨 Controller 更新回归。
 
 设计中的实施目标不等于已验证能力；对外说明以兼容性矩阵和对应结果记录为准。
