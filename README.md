@@ -28,7 +28,7 @@ PVC: upperdir + workdir + metadata
 
 RootPV consists of:
 
-- `persistent-rootfs-controller`: validates opted-in Pods and mutates them for RootPV.
+- `persistent-rootfs-controller`: validates and mutates opted-in Pods, and optionally provisions and protects retained root PVCs.
 - `persistent-rootfsd`: a node DaemonSet that resolves PVC mounts, manages metadata, and holds a single-writer lease.
 - `rootfs-runtime-wrapper`: prepares the OverlayFS root filesystem before delegating to the real OCI runtime.
 - `containerd-shim-rootpv-kata-v2`: proxies Kata + QEMU task creation and deletion for persistent root filesystems.
@@ -128,8 +128,8 @@ restart containerd when required. Review node paths, the containerd socket, and 
 Kata requires an image containing the new proxy shim and the current Chart installer. Build from this branch
 using Section 2, or verify that the selected CI artifact includes this implementation; a latest tag alone is insufficient.
 
-The storage-policy values are rendered into a ConfigMap; the current Controller does not load that file to
-enforce a StorageClass allowlist. Verify the actual PVC filesystem and OverlayFS capabilities.
+The Controller enforces storage policy for automatic PVC requests only. Verify the PVC filesystem
+and OverlayFS capabilities before authorizing a StorageClass.
 
 ### 1. Quick start: use CI artifacts
 
@@ -232,7 +232,40 @@ kubectl get nodes -l openfuyao.cn/persistent-rootfs-ready=true
 
 ### 5. Verify a persistent-rootfs workload
 
-After creating a PVC with the selected StorageClass, opt a Pod in with the target container, PVC volume,
+**Automatic PVC (opt-in).** Upgrade the Controller and nodes with automatic provisioning disabled.
+Use `runtimeClassMode: inject`, `flat-lowerdirs`, a fail-closed webhook covering the tenant namespace
+and a default scheduler that honors Pod scheduling gates. Check for existing PVCs labeled
+`openfuyao.cn/rootfs-auto-pvc` before enabling this feature. Add the following to the Helm values
+for an existing, trusted namespace and a tested StorageClass.
+
+```yaml
+config:
+  storagePolicy:
+    allowStorageClasses: [fast-ssd]
+    autoPVC:
+      enabled: true
+      namespaces: [demo]
+      defaultSize: 10Gi
+```
+
+A named Pod or StatefulSet template in `demo` then needs only this annotation.
+
+```yaml
+metadata:
+  annotations:
+    openfuyao.cn/rootfs-storage-class: fast-ssd
+```
+
+Each Pod gets one retained Filesystem/RWO PVC. Regular containers use separate
+`containers/<name>/{upper,work,meta}` directories by default. To limit persistence, set
+`openfuyao.cn/rootfs-container` or a `openfuyao.cn/rootfs.spec` list of container names.
+Deleting a Pod or scaling down retains the PVC and its storage costs. **Reusing a Pod name
+in the same namespace inherits its data.** Use separate namespaces for unrelated tenants.
+See the [configuration and rollback guide](docs/user-guide/deployment.md#按-storageclass-自动创建-pvc),
+[annotation compatibility matrix](docs/design/08-storageclass-auto-pvc-design.md#13-注解兼容性与优先级矩阵),
+and [validation results](tests/e2e/results/auto-pvc-2026-12-22.md).
+
+**Manual PVC.** After creating a PVC with the selected StorageClass, opt a Pod in with the target container, PVC volume,
 PVC-relative path, and strict image policy:
 
 ```yaml

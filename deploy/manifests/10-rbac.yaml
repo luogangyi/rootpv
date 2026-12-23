@@ -27,6 +27,9 @@ metadata:
     app.kubernetes.io/component: controller
     app.kubernetes.io/part-of: rootpv
 rules:
+- apiGroups: ["storage.k8s.io"]
+  resources: ["storageclasses"]
+  verbs: ["get"]
 - apiGroups:
   - ""
   resources:
@@ -277,3 +280,38 @@ subjects:
 - kind: ServiceAccount
   name: persistent-rootfs-node
   namespace: rootpv-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: persistent-rootfs-auto-pvc
+  labels:
+    app.kubernetes.io/name: persistent-rootfs
+    app.kubernetes.io/component: controller
+    app.kubernetes.io/part-of: rootpv
+rules:
+- apiGroups: [""]
+  resources: ["persistentvolumeclaims"]
+  verbs: ["create"]
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["patch"]
+# Example only. Bind separately in each authorized namespace.
+# ---
+# apiVersion: rbac.authorization.k8s.io/v1
+# kind: RoleBinding
+# metadata:
+#   name: persistent-rootfs-auto-pvc
+#   namespace: demo
+#   labels:
+#     app.kubernetes.io/name: persistent-rootfs
+#     app.kubernetes.io/component: controller
+#     app.kubernetes.io/part-of: rootpv
+# roleRef:
+#   apiGroup: rbac.authorization.k8s.io
+#   kind: ClusterRole
+#   name: persistent-rootfs-auto-pvc
+# subjects:
+# - kind: ServiceAccount
+#   name: persistent-rootfs-controller
+#   namespace: rootpv-system

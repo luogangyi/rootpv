@@ -47,9 +47,12 @@ kubectl -n "$namespace" create secret tls "$secret" \
   --dry-run=client -o yaml | kubectl apply -f -
 
 ca_bundle="$(base64 < "$tmpdir/tls.crt" | tr -d '\n')"
-kubectl patch mutatingwebhookconfiguration persistent-rootfs-mutating-webhook \
-  --type json \
-  -p "[{\"op\":\"replace\",\"path\":\"/webhooks/0/clientConfig/caBundle\",\"value\":\"${ca_bundle}\"}]"
-kubectl patch validatingwebhookconfiguration persistent-rootfs-validating-webhook \
-  --type json \
-  -p "[{\"op\":\"replace\",\"path\":\"/webhooks/0/clientConfig/caBundle\",\"value\":\"${ca_bundle}\"}]"
+for kind in mutating validating; do
+  resource="${kind}webhookconfiguration/persistent-rootfs-${kind}-webhook"
+  hook_count="$(kubectl get "$resource" -o go-template='{{len .webhooks}}')"
+  ((hook_count > 0)) || exit 1
+  for ((index=0; index<hook_count; index++)); do
+    kubectl patch "$resource" --type json \
+      -p "[{\"op\":\"replace\",\"path\":\"/webhooks/$index/clientConfig/caBundle\",\"value\":\"${ca_bundle}\"}]"
+  done
+done

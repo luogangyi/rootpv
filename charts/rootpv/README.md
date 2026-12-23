@@ -46,7 +46,10 @@ rootpv-runtime-adapters.yaml 和 rootfs-runtime-wrapper.yaml。
 | nodeAgent.hostPaths.containerdLib | containerd 宿主机数据目录 | /var/lib/containerd |
 | nodeAgent.allowedOverlaySnapshotRoots | 宿主机只读快照路径白名单 | /var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots |
 | nodeAgent.runtimeConfigurator.restartCommand | Shadow handler 变更后的 containerd 重载/重启命令 | 见 values.yaml |
-| config.storagePolicy.allowStorageClasses | 渲染到存储策略 ConfigMap 的类名配置；当前没有强制准入 allowlist 实现 | 空类名、rootpv-local |
+| config.storagePolicy.allowStorageClasses | 自动建盘允许的类名，忽略空串，denyStorageClasses 优先 | 空类名、rootpv-local |
+| config.storagePolicy.autoPVC.enabled | 自动创建并保留根盘 PVC | false |
+| config.storagePolicy.autoPVC.namespaces | 已存在的授权业务命名空间，启用 RBAC 时逐个创建 RoleBinding | [] |
+| config.storagePolicy.autoPVC.defaultSize | 新 PVC 的申请容量，必须为正值 | 10Gi |
 
 例如使用自定义 kubelet/containerd 目录：
 
@@ -71,8 +74,10 @@ RuntimeClass 仍使用集群级权限。使用 `rbac.create=false` 时也需自�
 
 values.yaml 中 supportedRuntimeTypes 是当前类型清单；修改该列表不会为任意 shim 增加实现。
 实际兼容性判断由 discovery 和 runtime adapter 代码执行。
-config.storagePolicy 当前渲染到 ConfigMap，但 Controller 没有读取该文件来强制执行类名准入；
-它不能替代对实际文件系统、PVC 模式和 OverlayFS 能力的验证。
+Controller 启动时读取 `storagePolicy.yaml`。Helm 会随配置摘要更新滚动 Controller。
+自动建盘要求 `inject`、`flat-lowerdirs`、`failurePolicy: Fail` 和支持调度门的默认调度器。
+策略只限制自动请求。启用前检查 PVC 标签来源、租户边界、配额与 OverlayFS 能力。
+参见[配置示例和回滚顺序](../../docs/user-guide/deployment.md#按-storageclass-自动创建-pvc)。
 
 ## CRI-O
 

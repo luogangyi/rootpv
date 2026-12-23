@@ -37,6 +37,9 @@ func NewAdmissionHandlerWithConfigProvider(provider func() config.Config) http.H
 	mux.HandleFunc("/validate-v1-pod", admissionEndpoint(func(req *admissionv1.AdmissionRequest) *admissionv1.AdmissionResponse {
 		return admission.HandleValidatePod(req, provider())
 	}))
+	mux.HandleFunc("/validate-v1-pvc", admissionEndpoint(func(req *admissionv1.AdmissionRequest) *admissionv1.AdmissionResponse {
+		return admission.HandleValidatePVC(req, provider())
+	}))
 	return mux
 }
 

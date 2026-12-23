@@ -109,4 +109,27 @@ webhooks:
       path: /validate-v1-pod
       port: 443
     caBundle: {{ $caBundle }}
+- name: vpvc.persistent-rootfs.openfuyao.cn
+  admissionReviewVersions: ["v1"]
+  sideEffects: None
+  failurePolicy: Fail
+  matchPolicy: {{ .Values.webhook.matchPolicy }}
+  timeoutSeconds: {{ .Values.webhook.timeoutSeconds }}
+  objectSelector:
+    matchExpressions:
+    - key: openfuyao.cn/rootfs-auto-pvc
+      operator: Exists
+  rules:
+  - apiGroups: [""]
+    apiVersions: ["v1"]
+    operations: ["CREATE", "UPDATE"]
+    resources: ["persistentvolumeclaims"]
+    scope: Namespaced
+  clientConfig:
+    service:
+      namespace: {{ .Release.Namespace }}
+      name: {{ $serviceName }}
+      path: /validate-v1-pvc
+      port: 443
+    caBundle: {{ $caBundle }}
 {{- end }}

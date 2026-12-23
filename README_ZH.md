@@ -28,7 +28,7 @@ PVC：upperdir + workdir + metadata
 
 RootPV 包含以下组件：
 
-- `persistent-rootfs-controller`：校验显式启用的 Pod，并完成 RootPV 所需的变更。
+- `persistent-rootfs-controller`：校验并变更显式启用的 Pod，在启用自动建盘时创建并保护保留的根盘 PVC。
 - `persistent-rootfsd`：以 DaemonSet 运行，解析 PVC 挂载、管理元数据并持有单写租约。
 - `rootfs-runtime-wrapper`：在调用真实 OCI runtime 前准备 OverlayFS 根文件系统。
 - `containerd-shim-rootpv-kata-v2`：代理 Kata + QEMU 的 task 创建和删除，接入持久化根文件系统。
@@ -123,7 +123,7 @@ containerd。部署前请检查 `charts/rootpv/values.yaml` 中的节点路径�
 
 Kata 功能要求当前 proxy shim 和 Chart installer；使用本分支构建镜像，或核实 CI 制品包含这些改动。
 
-存储策略 values 当前渲染为 ConfigMap，Controller 尚未读取该文件来强制执行 StorageClass allowlist。
+Controller 只对自动建盘请求执行 StorageClass 授权检查。手动指定 PVC 的行为保持不变。
 请验证实际 PVC 文件系统和 OverlayFS 能力。
 
 ### 1. 使用社区 CI 制品快速开始
@@ -222,7 +222,24 @@ kubectl get nodes -l openfuyao.cn/persistent-rootfs-ready=true
 
 ### 5. 验证持久根目录工作负载
 
-创建使用上述 StorageClass 的 PVC 后，通过目标容器、PVC volume、PVC 内相对路径和严格镜像策略
+**自动创建 PVC（默认关闭）**。管理员先按[部署指南](docs/user-guide/deployment.md#按-storageclass-自动创建-pvc)
+升级组件、配置允许的命名空间、StorageClass 和初始容量。在授权命名空间内，固定名称的 Pod 或
+StatefulSet 的 Pod 模板只需设置一个注解。
+
+```yaml
+metadata:
+  annotations:
+    openfuyao.cn/rootfs-storage-class: fast-ssd
+```
+
+每个 Pod 使用一个 Filesystem/RWO PVC，默认覆盖所有普通容器。每个容器在盘内独占
+`containers/<容器名>/{upper,work,meta}`。可用 `openfuyao.cn/rootfs-container` 单选，
+或用 `openfuyao.cn/rootfs.spec` 列出目标。删除 Pod 和缩容均保留 PVC，继续占用配额。
+**同一命名空间同名重建会继承原数据**，不同租户应使用独立命名空间。
+详见[注解兼容矩阵](docs/design/08-storageclass-auto-pvc-design.md#13-注解兼容性与优先级矩阵)
+和[验证记录](tests/e2e/results/auto-pvc-2026-12-22.md)。
+
+**手动指定 PVC**。创建使用上述 StorageClass 的 PVC 后，通过目标容器、PVC volume、PVC 内相对路径和严格镜像策略
 显式启用 RootPV：
 
 ```yaml

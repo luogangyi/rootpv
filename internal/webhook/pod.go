@@ -43,6 +43,13 @@ func MutatePod(pod *corev1.Pod, cfg config.Config) (bool, error) {
 	if cfg.MutationVersion == "" {
 		cfg.MutationVersion = MutationVersion
 	}
+	if rootfs.AutoPod(pod) {
+		return mutateAutoPod(pod, cfg)
+	}
+	return mutateConfiguredPod(pod, cfg)
+}
+
+func mutateConfiguredPod(pod *corev1.Pod, cfg config.Config) (bool, error) {
 	specs, enabled, err := rootfs.ParsePodSpec(pod.Annotations, rootfs.PodContainerNames(pod), rootfs.PodPVCVolumes(pod))
 	if err != nil {
 		return false, err
@@ -127,6 +134,9 @@ func injectRootfsAnchors(pod *corev1.Pod, specs []rootfs.ContainerRootfsSpec) {
 
 // ValidatePod 复算关键路由字段并拒绝不一致对象，防止用户绕过 MutatingWebhook 篡改 adapter 证据。
 func ValidatePod(pod *corev1.Pod, cfg config.Config) error {
+	if rootfs.AutoPod(pod) {
+		return ValidateAutoPod(pod, cfg)
+	}
 	specs, enabled, err := rootfs.ParsePodSpec(pod.Annotations, rootfs.PodContainerNames(pod), rootfs.PodPVCVolumes(pod))
 	if err != nil || !enabled {
 		return err
@@ -143,21 +153,30 @@ func ValidatePod(pod *corev1.Pod, cfg config.Config) error {
 		return err
 	}
 	if cfg.RuntimeAdapterCutover {
-		digest, err := adapter.ClusterDigest()
-		if err != nil {
-			return err
-		}
 		if pod.Spec.RuntimeClassName == nil || *pod.Spec.RuntimeClassName != effectiveRuntime ||
 			pod.Annotations[rootfs.AnnotationOriginalRuntimeClass] != originalRuntime ||
-			pod.Annotations[rootfs.AnnotationEffectiveRuntimeClass] != effectiveRuntime ||
-			pod.Annotations[rootfs.AnnotationRuntimeAdapterID] != adapter.ID ||
-			pod.Annotations[rootfs.AnnotationRuntimeAdapterMode] != string(adapter.Mode) ||
-			pod.Annotations[rootfs.AnnotationRuntimeAdapterConfigHash] != digest {
+			pod.Annotations[rootfs.AnnotationEffectiveRuntimeClass] != effectiveRuntime {
 			return fmt.Errorf("runtime_adapter_state_mismatch")
+		}
+		if err := validateAdapterEvidence(pod.Annotations, adapter); err != nil {
+			return err
 		}
 	}
 	if len(specs) == 0 {
 		return fmt.Errorf("persistent rootfs is enabled but no rootfs target exists")
+	}
+	return nil
+}
+
+func validateAdapterEvidence(a map[string]string, adapter config.RuntimeAdapter) error {
+	digest, err := adapter.ClusterDigest()
+	if err != nil {
+		return err
+	}
+	if a[rootfs.AnnotationRuntimeAdapterID] != adapter.ID ||
+		a[rootfs.AnnotationRuntimeAdapterMode] != string(adapter.Mode) ||
+		a[rootfs.AnnotationRuntimeAdapterConfigHash] != digest {
+		return fmt.Errorf("runtime_adapter_state_mismatch")
 	}
 	return nil
 }

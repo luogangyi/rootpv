@@ -31,9 +31,14 @@ spec:
         - --addr=:9443
         - --metrics-addr=:8080
         - --runtime-adapter-discovery=true
+        - --storage-policy-config=/etc/persistent-rootfs/storagePolicy.yaml
         - --tls-cert-file=/tls/tls.crt
         - --tls-private-key-file=/tls/tls.key
         env:
+        - name: POD_SERVICE_ACCOUNT
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.serviceAccountName
         - name: POD_NAMESPACE
           valueFrom:
             fieldRef:
@@ -79,6 +84,7 @@ spec:
       volumes:
       - name: config
         configMap:
+          optional: true
           name: persistent-rootfs-webhook-config
           items:
           - key: storagePolicy.yaml

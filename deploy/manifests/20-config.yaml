@@ -19,6 +19,10 @@ data:
     - glusterfs
     requirePVCVolume: true
     requireSubPathAnchor: true
+    autoPVC:
+      enabled: false
+      namespaces: []
+      defaultSize: 10Gi
   rootfsd.yaml: |
     kubeletRoot: /host/var/lib/kubelet
     containerdRunRoot: /host/run/containerd

@@ -26,6 +26,7 @@ type Config struct {
 	RuntimeAdapters       RuntimeAdapterConfig
 	RuntimeCatalog        RuntimeCatalog
 	StoragePolicy         StoragePolicy
+	ControllerUser        string
 }
 
 type RuntimeClassMode string
@@ -43,8 +44,11 @@ type RuntimeMapping struct {
 }
 
 type StoragePolicy struct {
-	Allowlist []string
-	Denylist  []string
+	Allowlist            []string      `yaml:"allowStorageClasses"`
+	Denylist             []string      `yaml:"denyStorageClasses"`
+	RequirePVCVolume     bool          `yaml:"requirePVCVolume"`
+	RequireSubPathAnchor bool          `yaml:"requireSubPathAnchor"`
+	AutoPVC              AutoPVCPolicy `yaml:"autoPVC"`
 }
 
 func Default() Config {

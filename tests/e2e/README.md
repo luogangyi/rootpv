@@ -1,7 +1,7 @@
 # RootPV 集群 E2E 测试
 
 本目录包含已部署 RootPV 集群的功能与性能脚本，以及 Kata + QEMU、gVisor、NVIDIA、Ascend、CRI-O 的手工测试清单。
-脚本通过 SSH 在控制面执行 kubectl，开发机无需保存 kubeconfig。
+功能与性能脚本通过 SSH 在控制面执行 kubectl。自动建盘脚本直接使用当前 kubectl 上下文。
 测试记录按运行时、存储和版本组合分别解释，不能由一个组合推导全部 runtime 支持。
 
 CRI-O 使用 [部署指南](../../docs/user-guide/cri-o.md) 和 [完整清单](manifests/cri-o.yaml)。
@@ -10,13 +10,28 @@ CRI-O 使用 [部署指南](../../docs/user-guide/cri-o.md) 和 [完整清单](m
 现有 containerd 脚本不能只换 socket 后当作 CRI-O 验收，需检查 storage helper、引用与回收。
 EBS PVC 按创建、重建、删除顺序串行测试；无 GPU/NPU 的环境不计硬件用例通过。
 
+## 自动创建根盘 PVC
+
+先按[部署指南](../../docs/user-guide/deployment.md#按-storageclass-自动创建-pvc)授权专用测试命名空间。
+在可运行 kubectl 的机器上指定已验证的 StorageClass 和测试节点的 `kubernetes.io/hostname` 标签值。
+
+```bash
+NAMESPACE=demo STORAGE_CLASS=fast-ssd NODE_NAME="<test-node>" \
+  TEST_IMAGE=busybox:1.36.1 bash tests/e2e/run-auto-pvc.sh
+```
+
+脚本使用独立 Pod 名称，检查服务端 dry-run、首次创建、两个目标容器分别写入、未选容器隔离及同名重建。
+成功后会删除测试 Pod 和本次新建的 PVC，底层 PV 按回收策略处理。失败时保留现场，按输出的名称检查和清理。
+使用云硬盘前先核对 PV 节点亲和性与目标节点类型。串行测试时，等上一轮的 VolumeAttachment、PVC 和 PV 完成清理后再开始下一轮。
+详见[云硬盘串行验证记录](results/auto-pvc-2026-12-22.md#云硬盘-csi-串行验证)。
+
 ## 前提和配置
 
 - Controller、node-agent 与具体 adapter 的就绪标签均可用。
 - 原 runtime 能独立运行普通 Pod；Kata 已安装 QEMU、可用的 guest kernel 和共享文件系统。
 - 测试节点能拉取镜像，或所选 CRI 后端已缓存同一测试镜像。
 - 自动化脚本使用可动态供给的 Filesystem + ReadWriteOnce 块 PVC；手工 Kata 清单另用静态 local PV。
-- 文件系统适合 OverlayFS upper/work；存储策略 ConfigMap 的类名配置不等于已实现的强制准入或后端验证。
+- 文件系统需适合 OverlayFS upper/work。自动模式的类名授权检查无法验证实际后端能力。
 
 普通 runc 配置：
 

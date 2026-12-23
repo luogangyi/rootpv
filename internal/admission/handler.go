@@ -22,6 +22,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"gitcode.com/openFuyao/rootpv/internal/config"
+	"gitcode.com/openFuyao/rootpv/internal/rootfs"
 	"gitcode.com/openFuyao/rootpv/internal/webhook"
 )
 
@@ -40,6 +41,13 @@ func HandleMutatePod(req *admissionv1.AdmissionRequest, cfg config.Config) *admi
 	if err != nil {
 		return deny(req.UID, err)
 	}
+	var old *corev1.Pod
+	if rootfs.AutoPod(pod) {
+		if err := checkIdentity(req, &pod.Namespace, pod.Name); err != nil {
+			return deny(req.UID, err)
+		}
+		old = pod.DeepCopy()
+	}
 	annotationsExisted := pod.Annotations != nil
 	runtimeExisted := pod.Spec.RuntimeClassName != nil
 	mutated, err := webhook.MutatePod(pod, cfg)
@@ -52,7 +60,11 @@ func HandleMutatePod(req *admissionv1.AdmissionRequest, cfg config.Config) *admi
 	}
 	ops := []patchOperation{
 		{Op: addOrReplace(annotationsExisted), Path: "/metadata/annotations", Value: pod.Annotations},
-		{Op: "replace", Path: "/spec/containers", Value: pod.Spec.Containers},
+	}
+	if old != nil {
+		ops = autoPatch(ops, old, pod)
+	} else {
+		ops = append(ops, patchOperation{Op: "replace", Path: "/spec/containers", Value: pod.Spec.Containers})
 	}
 	if pod.Spec.RuntimeClassName != nil {
 		ops = append(ops, patchOperation{Op: addOrReplace(runtimeExisted), Path: "/spec/runtimeClassName", Value: *pod.Spec.RuntimeClassName})
@@ -76,7 +88,7 @@ func HandleValidatePod(req *admissionv1.AdmissionRequest, cfg config.Config) *ad
 	if err != nil {
 		return deny(req.UID, err)
 	}
-	if err := webhook.ValidatePod(pod, cfg); err != nil {
+	if err := validatePodRequest(req, pod, cfg); err != nil {
 		return deny(req.UID, err)
 	}
 	return &admissionv1.AdmissionResponse{UID: req.UID, Allowed: true}
